@@ -1,0 +1,20 @@
+# Build output
+/build*/
+/native-desktop/build/
+__pycache__/
+*.pyc
+
+# Throwaway isolated KDE test sessions (GBs, contain machine paths)
+/native-desktop/stage/
+
+# Test evidence: logs and screenshots from real and test desktops
+/evidence/
+/native-desktop/tests/evidence/
+/tests/evidence-core/
+
+# Early experiments, kept locally
+/spikes/
+
+# Local working notes about this machine
+/docs/HANDOFF.md
+/IDEA.md

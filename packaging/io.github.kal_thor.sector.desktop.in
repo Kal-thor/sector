@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sector
+Comment=Create and manage desktop fences
+Icon=view-grid
+Exec=@CMAKE_INSTALL_PREFIX@/@CMAKE_INSTALL_LIBEXECDIR@/sector --settings
+Terminal=false
+Categories=Utility;Qt;KDE;
+StartupNotify=false

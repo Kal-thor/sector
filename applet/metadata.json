@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "io.github.kal_thor.sector",
+    "Name": "Sector",
+    "Description": "Desktop fences and edge auto-hide controls",
+    "Version": "0.1.0",
+    "License": "MIT",
+    "Icon": "view-grid"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

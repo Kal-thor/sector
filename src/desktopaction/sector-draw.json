@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "Draw a fence",
+        "Description": "Drag a box on the desktop to make a new Sector fence",
+        "Icon": "list-add",
+        "License": "GPL-2.0-or-later"
+    }
+}
