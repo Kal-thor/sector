@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "Hide or show sectors",
+        "Description": "Hide every Sector fence, or show them again",
+        "Icon": "view-visible",
+        "License": "GPL-2.0-or-later"
+    }
+}

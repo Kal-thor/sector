@@ -13,6 +13,8 @@ Item {
     // inactive palette (e.g. a darker selection colour on the hidden bar).
     // Setting "dimWhenUnfocused" (off by default) brings back the inactive colours.
     readonly property bool dimWhenUnfocused: backend && backend.settings ? backend.settings.dimWhenUnfocused === true : false
+    // Thumbnails and folder previews like Dolphin (setting "showPreviews", on by default).
+    readonly property bool showPreviews: backend && backend.settings ? backend.settings.showPreviews !== false : true
     Kirigami.Theme.colorGroup: dimWhenUnfocused && !Window.active ? Kirigami.Theme.Inactive : Kirigami.Theme.Active
     Kirigami.Theme.inherit: false
     required property var backend
@@ -85,8 +87,25 @@ Item {
     readonly property color baseColor: record.followTheme ? themeBackground : record.color
     readonly property color textColor: record.followTheme ? root.themeText : ((baseColor.r*0.299+baseColor.g*0.587+baseColor.b*0.114)>0.6 ? "#161616":"#f5f5f5")
     signal maskChanged()
-    function openMenu(item, x, y) {var p=item.mapToGlobal(x,y);backend.fenceMenu(record.id,p.x,p.y);}
+    function openMenu(item, x, y) {openMenuFor(record.id,item,x,y);}
+    function openMenuFor(id, item, x, y) {var p=item.mapToGlobal(x,y);backend.fenceMenu(id,p.x,p.y);}
+    // Tabs: this sector is one of several stacked together (only the shown one is drawn).
+    readonly property bool tabbed: record.tabs !== undefined && record.tabs.length > 1
+    readonly property bool tabDropTarget: canvas && canvas.tabDropTarget !== undefined && canvas.tabDropTarget === record.id
+    function tabAt(item, x, y) {
+        for (var i = 0; i < tabRow.children.length; i++) {
+            var t = tabRow.children[i];
+            if (t.objectName !== "tabButton") continue;
+            var p = item.mapToItem(t, x, y);
+            if (p.x >= 0 && p.x < t.width && p.y >= -6 && p.y < t.height + 6) return t.tabId;
+        }
+        return "";
+    }
     x: record.x; y: record.y; width: record.width; height: record.height
+    // A sector being dragged stays on top (e.g. over the one it will be stacked into).
+    z: titleMouse.pressed && titleMouse.moved ? 100 : 0
+    // Over a sector it would be stacked into: see-through, so that sector's highlight shows.
+    opacity: z > 0 && canvas && canvas.tabDropTarget !== undefined && canvas.tabDropTarget.length > 0 ? 0.45 : 1
     clip: true
     onEdgeChanged: { shown = edge === "none"; maskChanged(); }
     onXChanged: maskChanged()
@@ -149,10 +168,37 @@ Item {
             onClicked:mouse=>root.openMenu(this,mouse.x,mouse.y)
         }
         Rectangle {height:38;width:parent.width;radius:10;color:Qt.rgba(root.textColor.r,root.textColor.g,root.textColor.b,0.08)}
+        // Another sector dragged over this title bar: dropping stacks it in as a tab.
+        Rectangle {objectName:"tabDropHighlight";height:38;width:parent.width;radius:10;visible:root.tabDropTarget
+            color:Qt.alpha(root.themeHighlight,0.35);border.width:2;border.color:root.themeHighlight}
         Item {
             id:titleBar;height:38;width:parent.width
+            // Stacked sectors: one tab per sector instead of the single name.
+            Row {
+                id:tabRow;objectName:"tabRow"
+                visible:root.tabbed;spacing:4
+                readonly property real side: root.buttonsShown ? (root.centred ? buttonRow.width+8 : 8) : 8
+                readonly property real room: Math.max(0,titleBar.width-side-(root.buttonsShown?buttonRow.width+8:8))
+                x:root.centred?side+Math.max(0,(room-width)/2):side;anchors.verticalCenter:parent.verticalCenter
+                Repeater {
+                    model:root.tabbed?root.record.tabs:[]
+                    delegate:Rectangle {
+                        required property var modelData
+                        objectName:"tabButton"
+                        property string tabId:modelData.id
+                        readonly property bool current:modelData.active===true
+                        height:28;radius:6
+                        width:Math.min(tabLabel.implicitWidth+20,Math.max(48,(tabRow.room-tabRow.spacing*(root.record.tabs.length-1))/root.record.tabs.length))
+                        color:current?Qt.rgba(root.textColor.r,root.textColor.g,root.textColor.b,0.18):"transparent"
+                        border.width:1;border.color:Qt.rgba(root.textColor.r,root.textColor.g,root.textColor.b,current?0.35:0.15)
+                        Text {id:tabLabel;anchors.centerIn:parent;width:Math.min(implicitWidth,parent.width-12);elide:Text.ElideRight
+                            text:modelData.title;color:root.textColor;font.bold:parent.current;opacity:parent.current?1:0.75}
+                    }
+                }
+            }
             Text {
                 objectName:"titleText"
+                visible:!root.tabbed
                 // Centred: equal margins on both sides, wide enough to clear the buttons.
                 readonly property real side: root.buttonsShown ? (root.centred ? buttonRow.width+8 : 12) : 12
                 x:side;anchors.verticalCenter:parent.verticalCenter
@@ -175,11 +221,17 @@ Item {
                     var p=mapToItem(root.canvas,mouse.x,mouse.y);
                     if(Math.abs(p.x-origin.x)+Math.abs(p.y-origin.y)<4&&!moved)return;
                     moved=true;root.backend.moveFence(root.record.id,startX+p.x-origin.x,startY+p.y-origin.y,false);
+                    // Over another sector's title bar? Dropping there stacks this one in as a tab.
+                    root.canvas.tabDropTarget=root.backend.tabTargetAt?root.backend.tabTargetAt(root.record.screen,p.x,p.y,root.record.id):"";
                 }
                 onReleased:mouse=>{
-                    if(moved&&!root.record.locked)root.backend.moveFence(root.record.id,root.x,root.y,true);
-                    else if(mouse.button===Qt.RightButton)root.openMenu(titleMouse,mouse.x,mouse.y);
+                    const target=root.canvas.tabDropTarget||"";root.canvas.tabDropTarget="";
+                    if(moved&&!root.record.locked&&target.length)root.backend.AddTab(target,root.record.id);
+                    else if(moved&&!root.record.locked)root.backend.moveFence(root.record.id,root.x,root.y,true);
+                    else if(mouse.button===Qt.RightButton){const t=root.tabAt(titleMouse,mouse.x,mouse.y);root.openMenuFor(t||root.record.id,titleMouse,mouse.x,mouse.y);}
+                    else if(root.tabbed){const t=root.tabAt(titleMouse,mouse.x,mouse.y);if(t&&t!==root.record.id)root.backend.SetActiveTab(t);}
                 }
+                onCanceled:root.canvas.tabDropTarget=""
                 onDoubleClicked:mouse=>{if(mouse.button===Qt.LeftButton)root.backend.openFenceSettings(root.record.id);}
             }
             Row {
@@ -233,7 +285,7 @@ Item {
             Flow {
                 id:flow;width:scroll.width;spacing:4
                 Repeater {
-                    id:itemRepeater
+                    id:itemRepeater;objectName:"itemRepeater"
                     model:root.record.items
                     delegate:Item {
                         id:iconTile
@@ -244,7 +296,17 @@ Item {
                         readonly property bool selected:root.activeFocus&&root.selectedUrl===modelData.url
                         // Same hover/selection look as desktop icons (Folder View's FolderItemDelegate).
                         PlasmaExtras.Highlight {objectName:"itemHighlight";anchors.fill:parent;visible:itemMouse.containsMouse||iconTile.selected;hovered:itemMouse.containsMouse;pressed:iconTile.selected;active:Window.active}
-                        Kirigami.Icon {objectName:"itemIcon";anchors.horizontalCenter:parent.horizontalCenter;y:4;width:root.iconPx;height:width;source:iconTile.modelData.exists?iconTile.modelData.icon:"dialog-warning"}
+                        // Plain icon until (and unless) KDE's preview plugins draw a thumbnail.
+                        Kirigami.Icon {objectName:"itemIcon";anchors.horizontalCenter:parent.horizontalCenter;y:4;width:root.iconPx;height:width;visible:!preview.shown;source:iconTile.modelData.exists?iconTile.modelData.icon:"dialog-warning"}
+                        Image {
+                            id:preview;objectName:"itemPreview"
+                            anchors.horizontalCenter:parent.horizontalCenter;y:4;width:root.iconPx;height:width
+                            asynchronous:true;cache:true;fillMode:Image.PreserveAspectFit;smooth:true
+                            sourceSize:Qt.size(width*Screen.devicePixelRatio,height*Screen.devicePixelRatio)
+                            source:root.showPreviews&&iconTile.modelData.preview===true?"image://sectorpreview/"+iconTile.modelData.url+"?"+(iconTile.modelData.modified||0):""
+                            readonly property bool shown:status===Image.Ready&&implicitWidth>1 // 1x1 = nothing to preview
+                            visible:shown
+                        }
                         Text {id:label;x:3;y:root.iconPx+8;width:parent.width-6;text:iconTile.modelData.name;horizontalAlignment:Text.AlignHCenter;wrapMode:Text.WrapAtWordBoundaryOrAnywhere;maximumLineCount:2;elide:Text.ElideRight;color:iconTile.modelData.exists?root.textColor:"#ff9a88"}
                         MouseArea {
                             id:itemMouse;anchors.fill:parent;acceptedButtons:Qt.LeftButton|Qt.RightButton;hoverEnabled:true

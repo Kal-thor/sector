@@ -6,6 +6,7 @@ TestCase {
  id: test
  name: "FenceInteraction"
  width: 640; height: 500; visible: true; when: windowShown
+ property string tabDropTarget: ""   // the canvas role (Desktop.qml)
  property var fake: ({
    settings: {hideDelay:80,animationDuration:30,handleThickness:8,handleLength:80,iconSize:48},
    record: function(id) { return {}; },
@@ -150,6 +151,70 @@ TestCase {
    f.backend=({settings:Object.assign({},fake.settings,{dimWhenUnfocused:true}),themeColors:{highlight:"#5fb3c7",highlightedText:"#0c1416",background:"#202326",text:"#fcfcfc"}});wait(50);
    verify(Qt.rgba(bar.color.r,bar.color.g,bar.color.b,1)!==Qt.color("#5fb3c7"));
    compare(Qt.rgba(bar.color.r,bar.color.g,bar.color.b,1),f.Window.active?activeRef.color:inactiveRef.color);
+ }
+ function test_previewsLikeDolphin() {
+   var f=make("none");
+   f.backend=({settings:Object.assign({},fake.settings,{showPreviews:true})});
+   f.record=Object.assign({},f.record,{items:[
+     {name:"Pics",url:"file:///fixture/Pics",icon:"folder",exists:true,directory:true,preview:true,modified:42},
+     {name:"Konsole",url:"file:///fixture/konsole.desktop",icon:"utilities-terminal",exists:true,preview:false,modified:7}]});wait(50);
+   var previews=[],icons=[];
+   for(var i=0;i<2;i++){var t=findChild(f,"itemRepeater").itemAt(i);
+     for(var c=0;c<t.children.length;c++){if(t.children[c].objectName==="itemPreview")previews.push(t.children[c]);if(t.children[c].objectName==="itemIcon")icons.push(t.children[c]);}}
+   compare(previews.length,2);
+   compare(String(previews[0].source),"image://sectorpreview/file:///fixture/Pics?42");   // modified time: redrawn when it changes
+   compare(String(previews[1].source),"");                                                 // launchers keep their own icon
+   tryVerify(function(){return previews[0].status!==Image.Loading;},2000);
+   verify(icons[0].visible);                                    // no preview available here: plain icon stays
+   verify(!previews[0].visible);
+   f.backend=({settings:Object.assign({},fake.settings,{showPreviews:false})});wait(50);
+   compare(String(previews[0].source),"");                                                 // setting off
+   f.backend=({settings:fake.settings});wait(50);
+   compare(String(previews[0].source),"image://sectorpreview/file:///fixture/Pics?42");   // on by default
+ }
+ function test_tabsShowSwitchAndStack() {
+   var f=make("none"),active=[],stacked=[],menus=[],moves=[];
+   f.backend=({settings:fake.settings,moveFence:function(id,x,y,done){moves.push(done);},
+     SetActiveTab:function(id){active.push(id);},AddTab:function(target,id){stacked.push([target,id]);},
+     fenceMenu:function(id){menus.push(id);},
+     tabTargetAt:function(screen,x,y,id){return y<60&&x>400?"two":"";}});
+   compare(findChild(f,"tabRow").visible,false);                 // a lone sector shows its name
+   f.record=Object.assign({},f.record,{tabs:[{id:"one",title:"Work",active:true},{id:"two",title:"Games",active:false}]});wait(50);
+   verify(findChild(f,"tabRow").visible);verify(!findChild(f,"titleText").visible);
+   var buttons=[];var row=findChild(f,"tabRow");
+   for(var i=0;i<row.children.length;i++)if(row.children[i].objectName==="tabButton")buttons.push(row.children[i]);
+   compare(buttons.length,2);compare(buttons[0].current,true);
+   // Click the other tab: switch.
+   var title=findChild(f,"titleText").parent;
+   var p=buttons[1].mapToItem(test,buttons[1].width/2,buttons[1].height/2);
+   mouseClick(test,p.x,p.y);
+   compare(active,["two"]);
+   p=buttons[0].mapToItem(test,buttons[0].width/2,buttons[0].height/2);
+   mouseClick(test,p.x,p.y);
+   compare(active,["two"]);                                      // the shown tab: nothing to do
+   // Right-click a tab: that tab's menu.
+   p=buttons[1].mapToItem(test,buttons[1].width/2,buttons[1].height/2);
+   mouseClick(test,p.x,p.y,Qt.RightButton);
+   compare(menus,["two"]);
+   // Drag the title bar over another sector's title bar: highlighted target, drop = stack.
+   mousePress(test,20,18);mouseMove(test,200,18);mouseMove(test,450,20);
+   compare(test.tabDropTarget,"two");
+   compare(f.z,100);                                             // dragged sector drawn on top
+   verify(f.opacity<0.5);                                        // see-through over a drop target
+   mouseRelease(test,450,20);
+   compare(f.z,0);compare(f.opacity,1);
+   compare(stacked,[["two","one"]]);compare(test.tabDropTarget,"");
+   verify(moves.indexOf(true)<0);                                // no ordinary move on a stack drop
+   // Elsewhere: an ordinary move.
+   mousePress(test,20,18);mouseMove(test,60,200);mouseRelease(test,60,200);
+   compare(stacked.length,1);verify(moves.indexOf(true)>=0);
+ }
+ function test_tabDropHighlight() {
+   var f=make("none");
+   verify(!findChild(f,"tabDropHighlight").visible);
+   test.tabDropTarget="one";wait(20);
+   verify(findChild(f,"tabDropHighlight").visible);
+   test.tabDropTarget="";
  }
  function test_selectionUsesDesktopHighlight() {
    var f=make("none"),entries=[];

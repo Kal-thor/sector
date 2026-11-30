@@ -11,6 +11,16 @@ from gi.repository import Gio, GLib
 from everyday_session import EverydaySession, ROOT
 
 
+
+def stored(state):
+    """The saved document minus Sector's automatic per-monitor-setup layouts.
+    A new setup (another scale, an output going away) is remembered on its own;
+    the sectors themselves, settings, rules and named layouts must not change."""
+    snapshots = state.get('snapshots', [])
+    assert all(s.get('setup') for s in snapshots if not s.get('name')), snapshots
+    return {**{k: v for k, v in state.items() if k != 'snapshots'},
+            'named': [s for s in snapshots if s.get('name')]}
+
 class DisplaySession(EverydaySession):
     def __init__(self):
         super().__init__()  # Verifies private HOME/bus/socket and exact KWin parent.
@@ -156,7 +166,7 @@ class DisplaySession(EverydaySession):
             assert f['x'] + f['width'] <= p['width'] and f['y'] + f['height'] <= p['height'], p
         assert abs(probes['Virtual-1']['width'] * scale - 1024) <= scale
         assert abs(probes['Virtual-1']['height'] * scale - 768) <= scale
-        assert json.loads(self.call('State')) == self.saved, 'Scaling changed stored layout'
+        assert stored(json.loads(self.call('State'))) == stored(self.saved), 'Scaling changed stored layout'
         return probes, windows
 
     def hover_second(self):
@@ -206,14 +216,14 @@ class DisplaySession(EverydaySession):
         self.configure('output.Virtual-1.disable')
         self.wait(lambda: len(self.visible('Virtual-0')) == 2, 'missing-screen fallback')
         assert len(self.windows()) == 1
-        assert json.loads(self.call('State')) == self.saved, 'Disconnect rewrote preferred output'
+        assert stored(json.loads(self.call('State'))) == stored(self.saved), 'Disconnect rewrote preferred output'
         self.phase('disconnect-fallback', probe=self.probes()['Virtual-0'], screenshot=self.capture('display-disconnected'))
         self.configure('output.Virtual-1.enable', 'output.Virtual-1.position.1024,0')
         probes, windows = self.assert_layout(1.0)
         self.hover_second()
         self.phase('reconnect-restores-output', probes=probes, windows=windows)
         self.stop_helper()
-        assert json.loads(self.config.read_text()) == self.saved
+        assert stored(json.loads(self.config.read_text())) == stored(self.saved)
         self.start_helper()
         probes, windows = self.assert_layout(1.0)
         self.hover_second()

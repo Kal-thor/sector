@@ -65,6 +65,17 @@ int main(int argc,char **argv) {
         KGlobalAccel::self()->setDefaultShortcut(&draw,keys);
         KGlobalAccel::self()->setShortcut(&draw,keys); // keeps a user's own choice
     }
+    // Meta+Shift+D hides or shows every sector (quick-hide).
+    QAction quick("Hide or show all sectors");
+    quick.setObjectName("toggle-sectors");
+    quick.setProperty("componentName","sector");
+    quick.setProperty("componentDisplayName","Sector");
+    QObject::connect(&quick,&QAction::triggered,&controller,[&]{controller.ToggleQuickHide();});
+    if(!args.isSet("no-shortcut")){
+        const QList<QKeySequence> keys{QKeySequence(Qt::META|Qt::SHIFT|Qt::Key_D)};
+        KGlobalAccel::self()->setDefaultShortcut(&quick,keys);
+        KGlobalAccel::self()->setShortcut(&quick,keys);
+    }
     QObject::connect(&app,&QCoreApplication::aboutToQuit,&controller,[&]{controller.flush();});
     return app.exec();
 }

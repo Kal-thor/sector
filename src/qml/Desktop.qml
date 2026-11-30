@@ -3,6 +3,8 @@ Item {
     id:desktopCanvas
     readonly property bool releasing: fencesBackend.itemDragActive === true
     readonly property bool drawing: fencesBackend.drawing === true
+    // The sector whose title bar a dragged sector is over (it becomes a tab on drop).
+    property string tabDropTarget: ""
     function scheduleMask() {maskTimer.restart();}
     function reportMask() {
         var regions=[];
@@ -49,7 +51,7 @@ Item {
             backend:fencesBackend
             canvas:desktopCanvas
             record:model.record
-            visible:record.screen===outputName&&!record.closed
+            visible:record.screen===outputName&&!record.closed&&!record.tabHidden&&!fencesBackend.quickHidden
             onMaskChanged:desktopCanvas.scheduleMask()
         }
     }

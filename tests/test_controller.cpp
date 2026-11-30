@@ -4,6 +4,9 @@
 #include <QDialog>
 #include <QLabel>
 #include "controller.h"
+#include "previewprovider.h"
+#include <QQuickTextureFactory>
+#include <QImage>
 class ControllerTest: public QObject {
  Q_OBJECT
 private slots:
@@ -178,6 +181,213 @@ private slots:
    QCOMPARE(t.value("background").value<QColor>(),QColor("#202326"));
    QCOMPARE(t.value("text").value<QColor>(),QColor("#fcfcfc"));
    QApplication::setPalette(old);
+ }
+ void sortingRulesSendNewDesktopFilesToSectors() {
+   QTemporaryDir dir; const auto desktop=dir.filePath("Desktop"), state=dir.filePath("state"); QDir().mkpath(desktop);
+   auto touch=[&](const QString &name,const QByteArray &bytes={}){QFile f(desktop+"/"+name);QVERIFY(f.open(QIODevice::WriteOnly));f.write(bytes);};
+   auto url=[&](const QString &name){return QUrl::fromLocalFile(desktop+"/"+name).toString(QUrl::FullyEncoded);};
+   touch("old.png",QByteArray::fromHex("89504e470d0a1a0a"));                // there before: not "new"
+   touch("mine.png",QByteArray::fromHex("89504e470d0a1a0a"));
+   { QFile f(desktop+"/.hidden");QVERIFY(f.open(QIODevice::WriteOnly));f.write("mine.png\n"); } // the user's own hidden line
+   Controller c(dir.filePath("config.json"),nullptr,desktop);
+   c.enableDesktopHiding(state);
+   const auto pics=c.CreateFence(), tools=c.CreateFence(), folder=c.CreateFence(), closed=c.CreateFence();
+   QVERIFY(c.SetFolder(folder,QUrl::fromLocalFile(dir.path()).toString()));
+   QVERIFY(c.CloseFence(closed));
+   auto rule=[](const QString &kind,const QString &pattern,const QString &fence,bool on=true){
+     return QJsonObject{{"kind",kind},{"pattern",pattern},{"fence",fence},{"enabled",on}};};
+   // A bad rule rejects the whole list; the old rules stay.
+   QVERIFY(!c.SetRules(QJsonDocument(QJsonArray{rule("type","images",pics),rule("type","bogus",pics)}).toJson()));
+   QVERIFY(!c.SetRules("not json"));
+   QCOMPARE(c.Rules(),QString("[]"));
+   // Rules pointing at a folder sector or a closed sector are skipped in favour of the next one.
+   QVERIFY(c.SetRules(QJsonDocument(QJsonArray{rule("extension","AppImage",folder),rule("extension","AppImage",closed),
+       rule("extension","AppImage",tools),rule("type","images",pics),rule("name","*",tools,false),rule("name","download*",pics)}).toJson()));
+   QCOMPARE(QJsonDocument::fromJson(c.Rules().toUtf8()).array().size(),6);
+   touch("pog.AppImage");
+   touch("photo.jpg",QByteArray::fromHex("ffd8ffe0"));
+   touch("download.png.part");            // in progress: left alone
+   touch("readme.txt");                   // no rule matches
+   QTRY_VERIFY_WITH_TIMEOUT(c.record(tools).value("items").toList().size()==1,5000);
+   QTRY_VERIFY_WITH_TIMEOUT(c.record(pics).value("items").toList().size()==1,5000);
+   QCOMPARE(c.record(tools).value("items").toList()[0].toMap().value("url").toString(),url("pog.AppImage"));
+   QCOMPARE(c.record(pics).value("items").toList()[0].toMap().value("url").toString(),url("photo.jpg"));
+   QVERIFY(c.record(folder).value("items").toList().size()>0);                  // its own listing, nothing added
+   QVERIFY(QFileInfo::exists(desktop+"/pog.AppImage"));                         // nothing moved on disk
+   QVERIFY(QFileInfo::exists(dir.filePath("pog.AppImage"))==false);
+   const auto hidden=[&]{QFile f(desktop+"/.hidden");return f.open(QIODevice::ReadOnly)?QString::fromUtf8(f.readAll()):QString();};
+   QVERIFY(hidden().contains("pog.AppImage")); QVERIFY(hidden().contains("photo.jpg")); // hidden from the desktop like a drop
+   QTest::qWait(1200);
+   QCOMPARE(c.record(pics).value("items").toList().size(),1);                   // the .part file and readme stayed loose
+   // "Sort desktop now" takes existing loose icons, but not ones the user hid.
+   QCOMPARE(c.SortDesktopNow(),1);
+   const auto picItems=c.record(pics).value("items").toList();
+   QCOMPARE(picItems.size(),2);
+   QVERIFY(picItems[0].toMap().value("url").toString()==url("old.png")||picItems[1].toMap().value("url").toString()==url("old.png"));
+   QCOMPARE(c.SortDesktopNow(),0);                                             // already sorted
+   // A file already in a sector is never taken over by a rule.
+   QVERIFY(c.SetRules(QJsonDocument(QJsonArray{rule("type","images",tools)}).toJson()));
+   QCOMPARE(c.SortDesktopNow(),0);
+   // Rules persist.
+   QVERIFY(c.flush());
+   Controller again(dir.filePath("config.json"),nullptr,desktop);
+   QCOMPARE(QJsonDocument::fromJson(again.Rules().toUtf8()).array()[0].toObject().value("fence").toString(),tools);
+ }
+ void layoutSnapshotsSaveAndRestoreEverything() {
+   QTemporaryDir dir; const auto desktop=dir.filePath("Desktop"); QDir().mkpath(desktop);
+   for(const auto &name:QStringList{"a.txt","b.txt"}){QFile f(desktop+"/"+name);QVERIFY(f.open(QIODevice::WriteOnly));}
+   auto url=[&](const QString &name){return QUrl::fromLocalFile(desktop+"/"+name).toString(QUrl::FullyEncoded);};
+   Controller c(dir.filePath("config.json"),nullptr,desktop);
+   const auto one=c.CreateFence();
+   QCOMPARE(c.AddUrls(one,{url("a.txt")}),1);
+   c.moveFence(one,100,120,true);
+   QVERIFY(!c.SaveLayout("  "));
+   QVERIFY(c.SaveLayout("Work"));
+   // Change it all.
+   c.moveFence(one,300,200,true); QCOMPARE(c.AddUrls(one,{url("b.txt")}),1);
+   QVERIFY(c.SetAppearance(one,false,"#abcdef",0.5));
+   const auto two=c.CreateFence();
+   QSignalSpy reset(&c,&QAbstractItemModel::modelReset);
+   QVERIFY(c.RestoreLayout("Work"));
+   QCOMPARE(reset.count(),1);
+   QCOMPARE(c.rowCount(),1);
+   QCOMPARE(c.record(one).value("x").toInt(),100);
+   QCOMPARE(c.record(one).value("items").toList().size(),1);
+   QCOMPARE(c.record(one).value("followTheme").toBool(),true);
+   QVERIFY(c.record(two).isEmpty());
+   // The layout before restoring is kept, so a restore can be undone.
+   const auto names=[&]{QStringList n;for(const auto &v:QJsonDocument::fromJson(c.Layouts().toUtf8()).array())n<<v.toObject().value("name").toString();return n;};
+   QCOMPARE(names(),(QStringList{"Work","Before last restore"}));
+   QVERIFY(c.RestoreLayout("Before last restore"));
+   QCOMPARE(c.rowCount(),2);
+   QCOMPARE(c.record(one).value("items").toList().size(),2);
+   QCOMPARE(c.record(one).value("x").toInt(),300);
+   QVERIFY(!c.RestoreLayout("Missing"));
+   QVERIFY(c.RenameLayout("Work","Office")); QVERIFY(!c.RenameLayout("Office","Before last restore"));
+   QVERIFY(c.DeleteLayout("Before last restore"));
+   QCOMPARE(names(),QStringList{"Office"});
+   QCOMPARE(QJsonDocument::fromJson(c.Layouts().toUtf8()).array()[0].toObject().value("sectors").toInt(),1);
+ }
+ void monitorSetupsRememberTheirOwnLayout() {
+   QTemporaryDir dir; const auto config=dir.filePath("config.json");
+   Controller c(config,nullptr,dir.filePath("Desktop"));
+   const auto id=c.CreateFence();
+   c.setScreenSetup("laptop");               // first setup: just adopted
+   c.moveFence(id,100,100,true);
+   QVERIFY(c.flush());
+   c.setScreenSetup("docked");               // new setup, nothing saved for it: stays put
+   QCOMPARE(c.record(id).value("x").toInt(),100);
+   QCOMPARE(c.ScreenSetup(),QString("docked"));
+   c.moveFence(id,300,150,true);
+   c.setScreenSetup("laptop");               // back on the laptop: its layout returns
+   QCOMPARE(c.record(id).value("x").toInt(),100);
+   c.setScreenSetup("docked");
+   QCOMPARE(c.record(id).value("x").toInt(),300);
+   QCOMPARE(c.record(id).value("y").toInt(),150);
+   // Turned off: no switching.
+   QVERIFY(c.SetOption("layoutPerSetup","false"));
+   c.setScreenSetup("laptop");
+   QCOMPARE(c.record(id).value("x").toInt(),300);
+   QVERIFY(Controller::currentScreenSetup().size()>0);
+ }
+ void previewsComeFromKdePlugins() {
+   QCOMPARE(PreviewProvider::urlFromId("file:///a%20b/c?123"),QString("file:///a%20b/c"));
+   QCOMPARE(PreviewProvider::urlFromId("file:///plain"),QString("file:///plain"));
+   QVERIFY(PreviewProvider::plugins().size()>0);
+   QTemporaryDir dir; const auto folder=dir.filePath("Pics"); QDir().mkpath(folder);
+   for(const auto &[name,colour]:QList<QPair<QString,QColor>>{{"red.png",Qt::red},{"blue.png",Qt::blue}}){
+     QImage img(96,96,QImage::Format_RGB32);img.fill(colour);QVERIFY(img.save(folder+"/"+name));}
+   PreviewProvider provider;
+   auto get=[&](const QString &path){
+     std::unique_ptr<QQuickImageResponse> r(provider.requestImageResponse(QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded)+"?1",QSize(128,128)));
+     QSignalSpy done(r.get(),&QQuickImageResponse::finished);
+     if(!done.wait(20000))return QImage();
+     std::unique_ptr<QQuickTextureFactory> t(r->textureFactory());
+     const auto img=t?t->image():QImage();
+     return img.width()>1?img:QImage();                               // 1x1 marker = no preview
+   };
+   const auto file=get(folder+"/red.png");
+   QVERIFY(!file.isNull());
+   QVERIFY(qRed(file.pixel(file.width()/2,file.height()/2))>200);       // the picture itself
+   if(!PreviewProvider::plugins().contains("directorythumbnail"))QSKIP("folder previews turned off in Dolphin");
+   const auto preview=get(folder);
+   QVERIFY2(!preview.isNull(),"KDE drew no folder preview");
+   bool red=false,blue=false;                                          // the folder shows what is inside
+   for(int y=0;y<preview.height();y+=2)for(int x=0;x<preview.width();x+=2){const QColor c=preview.pixelColor(x,y);
+     if(c.red()>200&&c.green()<60&&c.blue()<60)red=true;if(c.blue()>200&&c.red()<60&&c.green()<60)blue=true;}
+   QVERIFY(red&&blue);
+   QVERIFY(get(dir.filePath("missing.png")).isNull());                // nothing to preview: QML keeps the icon
+ }
+ void quickHideTogglesEverySector() {
+   QTemporaryDir dir; Controller c(dir.filePath("config.json"),nullptr,dir.filePath("Desktop"));
+   const auto id=c.CreateFence();
+   QSignalSpy spy(&c,&Controller::quickHiddenChanged);
+   QVERIFY(!c.QuickHidden());
+   QVERIFY(c.ToggleQuickHide()); QVERIFY(c.QuickHidden()); QCOMPARE(spy.count(),1);
+   QVERIFY(!c.record(id).value("closed").toBool());          // only out of sight, nothing changes
+   QVERIFY(!c.ToggleQuickHide()); QVERIFY(!c.QuickHidden());
+   c.SetQuickHidden(true); QVERIFY(c.DrawFence()); QVERIFY(!c.QuickHidden()); c.cancelDrawing();   // drawing shows them again
+   c.SetQuickHidden(true); QVERIFY(!c.CreateFence().isEmpty()); QVERIFY(!c.QuickHidden());
+   // Turned off in settings: the shortcut and mouse action do nothing (but can always show).
+   QVERIFY(c.SetOption("quickHide","false"));
+   QVERIFY(!c.ToggleQuickHide()); QVERIFY(!c.QuickHidden());
+   c.SetQuickHidden(true); QVERIFY(!c.ToggleQuickHide()); QVERIFY(!c.QuickHidden());
+   QVERIFY(c.flush());
+   Controller again(dir.filePath("config.json"),nullptr,dir.filePath("Desktop"));
+   QVERIFY(!again.QuickHidden());                           // never saved: a restart shows every sector
+ }
+ void tabsStackSectorsIntoOne() {
+   QTemporaryDir dir; const auto desktop=dir.filePath("Desktop"); QDir().mkpath(desktop);
+   for(const auto &name:QStringList{"a.txt","b.txt"}){QFile f(desktop+"/"+name);QVERIFY(f.open(QIODevice::WriteOnly));}
+   auto url=[&](const QString &name){return QUrl::fromLocalFile(desktop+"/"+name).toString(QUrl::FullyEncoded);};
+   Controller c(dir.filePath("config.json"),nullptr,desktop);
+   const auto a=c.CreateFenceAt("x",20,40,300,200,false), b=c.CreateFenceAt("x",400,40,300,220,false);
+   QCOMPARE(c.AddUrls(a,{url("a.txt")}),1); QCOMPARE(c.AddUrls(b,{url("b.txt")}),1);
+   QVERIFY(c.Rename(a,"Work")); QVERIFY(c.Rename(b,"Games"));
+   const auto screen=c.record(a).value("screen").toString();
+   // Drop target: B's title bar, not its body; never the dragged sector's own stack.
+   QCOMPARE(c.tabTargetAt(screen,450,50,a),b);
+   QVERIFY(c.tabTargetAt(screen,450,150,a).isEmpty());
+   QVERIFY(c.tabTargetAt(screen,450,50,b).isEmpty());
+   QVERIFY(c.AddTab(b,a));
+   // The stack sits where B was; A is shown, B is behind its tab.
+   auto ra=c.record(a), rb=c.record(b);
+   QCOMPARE(ra.value("x").toInt(),400); QCOMPARE(ra.value("height").toInt(),220);
+   QVERIFY(!ra.value("tabHidden").toBool()); QVERIFY(rb.value("tabHidden").toBool());
+   const auto tabs=ra.value("tabs").toList();
+   QCOMPARE(tabs.size(),2);
+   QCOMPARE(tabs[0].toMap().value("title").toString(),QString("Games"));
+   QVERIFY(tabs[1].toMap().value("active").toBool());
+   QCOMPARE(ra.value("items").toList().size(),1);              // each tab shows its own icons
+   QCOMPARE(c.DesktopAssignments().size(),2);                  // the other tab's icons stay hidden
+   QVERIFY(c.tabTargetAt(screen,450,50,a).isEmpty());          // own stack
+   // Switching, moving and closing act on the stack.
+   QVERIFY(c.SetActiveTab(b));
+   QVERIFY(c.record(a).value("tabHidden").toBool()); QVERIFY(!c.record(b).value("tabHidden").toBool());
+   c.moveFence(a,100,300,true);
+   QCOMPARE(c.record(b).value("x").toInt(),100); QCOMPARE(c.record(a).value("y").toInt(),300);
+   QVERIFY(c.SetAppearance(a,false,"#445566",0.7));
+   QCOMPARE(c.record(b).value("color").toString(),QString("#445566"));   // one look for the stack
+   QVERIFY(c.CloseFence(a));
+   QVERIFY(c.record(b).value("closed").toBool());
+   QVERIFY(c.DesktopAssignments().isEmpty());                  // closed stack: every icon back on the desktop
+   QVERIFY(c.Reopen(b)); QCOMPARE(c.DesktopAssignments().size(),2);
+   QVERIFY(c.Lock(a,true));
+   QVERIFY(c.record(b).value("locked").toBool());
+   QVERIFY(!c.DetachTab(a)); QVERIFY(!c.RemoveItem(b,url("b.txt")));
+   QVERIFY(c.Lock(b,false));
+   // Detach: out beside the stack, not on top of it.
+   QVERIFY(c.DetachTab(a));
+   ra=c.record(a); rb=c.record(b);
+   QVERIFY(ra.value("tabs").toList().isEmpty()); QVERIFY(!ra.value("tabHidden").toBool()); QVERIFY(!rb.value("tabHidden").toBool());
+   QVERIFY(!QRect(ra.value("x").toInt(),ra.value("y").toInt(),ra.value("width").toInt(),ra.value("height").toInt())
+            .intersects(QRect(rb.value("x").toInt(),rb.value("y").toInt(),rb.value("width").toInt(),rb.value("height").toInt())));
+   QVERIFY(!c.DetachTab(a));
+   // Stacks persist.
+   QVERIFY(c.AddTab(a,b)); QVERIFY(c.flush());
+   Controller again(dir.filePath("config.json"),nullptr,desktop);
+   QCOMPARE(again.record(a).value("tabs").toList().size(),2);
+   QVERIFY(again.record(a).value("tabHidden").toBool());
  }
  void styleOpacityAndCreateAt() {
    QTemporaryDir dir; const auto path=dir.filePath("config.json"); QString id;

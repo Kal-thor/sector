@@ -19,6 +19,13 @@ Desktop fences for KDE Plasma 6, in the spirit of Stardock Fences. Sector runs o
 - **Draw a fence:** Meta+Shift+N or Ctrl+right-click on the desktop, then drag a box.
 - **Snapping:** fences snap to each other and never overlap (can be turned off).
 - **Icon size** follows the desktop's by default, with presets and a custom size per fence.
+- **Previews** like Dolphin: file thumbnails and folders that show what is inside (can be turned off).
+- **Tabs:** drag a fence's title bar onto another to stack them; switch with the tabs on the title bar.
+- **Quick-hide:** Ctrl+middle-click on the desktop or Meta+Shift+D hides and shows every fence.
+- **Sorting rules:** new desktop files go into a fence automatically by type, extension, name or
+  MIME type; "Sort desktop now" applies them to existing icons. Nothing moves on disk.
+- **Layouts:** save and restore named arrangements (everything, including icons), and Sector
+  remembers where fences go for each monitor setup and switches automatically.
 
 ## How hiding works
 Sector writes the names of fenced desktop items to `~/Desktop/.hidden`, which KDE's file
@@ -47,10 +54,10 @@ tools/sector.sh status
 Fences are stored in `~/.config/sector/config.json`.
 
 ## Repository layout
-- `src/core` – fence document, storage, geometry (snapping), `.hidden` handling
+- `src/core` – fence document (tabs, layouts), storage, geometry (snapping), sorting rules, `.hidden` handling
 - `src/app` – the helper: layer-shell surfaces, D-Bus API (`io.github.kal_thor.sector`), menus
 - `src/qml` – fence and desktop surfaces
-- `src/desktopaction` – the Ctrl+right-click "Draw a fence" mouse action
+- `src/desktopaction` – desktop mouse actions: Ctrl+right-click "Draw a fence", Ctrl+middle-click quick-hide
 - `tests` – C++ and QML tests
 - `native-desktop` – isolated KWin/Plasma test harness (`native-desktop/test.sh --integration`);
   also holds an earlier, retired Folder View derivative used by some of its checks

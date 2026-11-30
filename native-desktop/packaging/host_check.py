@@ -152,8 +152,10 @@ def main():
     parser.add_argument('--displays', action='store_true', help='Validate two private outputs and fractional scaling')
     parser.add_argument('--hidden-list', action='store_true', help='Spike: stock Folder View with KDE .hidden, plus Dolphin')
     parser.add_argument('--stock-fences', action='store_true', help='Stock desktop + helper hiding through .hidden')
+    parser.add_argument('--quickhide-icons', action='store_true', help='Spike: hide every loose icon and put each back where it was')
     parser.add_argument('--qml-import', type=Path, default=ROOT / 'build/qml')
     args = parser.parse_args()
+    if args.quickhide_icons: args.hidden_list=True
     if sum((args.migration, args.everyday, args.performance, args.panels, args.displays, args.hidden_list, args.stock_fences)) > 1:
         parser.error('Choose one extended host scenario')
     if args.everyday or args.hidden_list or args.stock_fences: args.pointer=True
@@ -258,7 +260,7 @@ d.writeConfig("iconSize",3);d.writeConfig("previews",false);d.reloadConfig();}
         if args.performance: driver='performance_session.py'
         if args.panels: driver='panel_session.py'
         if args.displays: driver='display_session.py'
-        if args.hidden_list: driver='hidden_list_session.py'
+        if args.hidden_list: driver='quickhide_icons_session.py' if args.quickhide_icons else 'hidden_list_session.py'
         if args.stock_fences: driver='stock_fences_session.py'
         session.write_text('#!/bin/sh\nexec /usr/bin/python3 '+shlex.quote(str(ROOT/'packaging'/driver))+'\n')
         env['SECTOR_HOST_LOG']=str(dirs['evidence']/'host.log')

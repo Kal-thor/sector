@@ -12,6 +12,7 @@
 #include <QPointer>
 #include <QRect>
 #include <QDeadlineTimer>
+#include <QSet>
 class QScreen;
 class QQuickView;
 class QDialog;
@@ -29,6 +30,9 @@ class Controller : public QAbstractListModel {
     // Fences use these instead of Kirigami.Theme, which switches to the inactive
     // palette whenever the desktop rather than the helper has focus.
     Q_PROPERTY(QVariantMap themeColors READ themeColors NOTIFY themeColorsChanged)
+    // Quick-hide: every sector out of sight until toggled back (not saved; a
+    // restart always shows them).
+    Q_PROPERTY(bool quickHidden READ QuickHidden NOTIFY quickHiddenChanged)
 public:
     enum { RecordRole = Qt::UserRole + 1 };
     explicit Controller(const QString &path, QObject *parent=nullptr, const QString &desktopDirectory={});
@@ -83,6 +87,16 @@ public:
     Q_INVOKABLE QString beginItemDragToken(const QString &id,const QString &url);
     Q_INVOKABLE void endItemDragToken(const QString &token,bool accepted=true);
     Q_INVOKABLE void startItemDrag(const QString &id,const QString &url);
+    // Sorting rules and layouts dialogs (fence menu / main settings).
+    Q_INVOKABLE void openRulesDialog(const QString &fenceId={});
+    Q_INVOKABLE void openLayoutsDialog();
+    // The sector whose title bar is under (x, y) on `screen`, for dropping a
+    // dragged sector on it as a new tab ("" if none or not allowed).
+    Q_INVOKABLE QString tabTargetAt(const QString &screen,double x,double y,const QString &dragged) const;
+    // The monitor setup changed (or, in tests, pretend it did): remember the old
+    // setup's layout and switch to the one saved for `key`, if any.
+    void setScreenSetup(const QString &key);
+    static QString currentScreenSetup();
 public slots:
     Q_SCRIPTABLE QString CreateFence();
     Q_SCRIPTABLE QString CreateFenceAt(const QString &screen,int x,int y,int width,int height,bool askName);
@@ -126,12 +140,31 @@ public slots:
     // Start drawing a new fence (fence menu, global shortcut, desktop mouse action).
     Q_SCRIPTABLE bool DrawFence();
     Q_SCRIPTABLE bool Drawing() const {return m_drawing;}
+    // Sorting rules: new desktop files go to a shortcut sector (nothing moves on disk).
+    Q_SCRIPTABLE QString Rules() const;                  // JSON array
+    Q_SCRIPTABLE bool SetRules(const QString &json);     // all-or-nothing
+    Q_SCRIPTABLE int SortDesktopNow();                   // loose desktop icons; returns how many were sorted
+    // Layout snapshots: named ones restore everything, including each sector's icons.
+    Q_SCRIPTABLE QString Layouts() const;                // JSON array of {name, saved, sectors}
+    Q_SCRIPTABLE bool SaveLayout(const QString &name);
+    Q_SCRIPTABLE bool RestoreLayout(const QString &name); // keeps the current one as "Before last restore"
+    Q_SCRIPTABLE bool RenameLayout(const QString &from,const QString &to);
+    Q_SCRIPTABLE bool DeleteLayout(const QString &name);
+    Q_SCRIPTABLE QString ScreenSetup() const {return m_setupKey;}
+    Q_SCRIPTABLE bool ToggleQuickHide();                 // returns the new state; false if turned off in settings
+    Q_SCRIPTABLE bool QuickHidden() const {return m_quickHidden;}
+    Q_SCRIPTABLE void SetQuickHidden(bool hidden);
+    // Tabs: stack sectors into one. Any id in a stack may be passed.
+    Q_SCRIPTABLE bool AddTab(const QString &target,const QString &sector);
+    Q_SCRIPTABLE bool DetachTab(const QString &id);
+    Q_SCRIPTABLE bool SetActiveTab(const QString &id);
 signals:
     Q_SCRIPTABLE void DesktopAssignmentsChanged();
     void itemDragActiveChanged();
     void drawingChanged();
     void settingsChanged();
     void themeColorsChanged();
+    void quickHiddenChanged();
     void errorChanged();
 private:
     void changed(const QString &id={});
@@ -148,6 +181,16 @@ private:
     QString folderCurrent(const Fences::Fence &f) const; // browsed path inside the root
     QVariantList folderEntries(const QString &path) const;
     void watchFolders();
+    bool acceptsSorting(const QString &fenceId) const;
+    bool sortEntry(const QString &path);       // true if a rule placed it
+    void scanDesktop();                        // new desktop entries -> rules
+    QSet<QString> m_desktopKnown;
+    QFileSystemWatcher m_desktopWatch;
+    QTimer m_desktopScan;
+    QString m_setupKey;
+    bool m_quickHidden=false;
+    QTimer m_setupTimer;
+    QPointer<QDialog> m_rulesDialog, m_layoutsDialog;
     QHash<QString,QString> m_browse; // fence id -> browsed local path (not saved)
     QFileSystemWatcher m_folderWatch;
     QTimer m_folderRefresh;

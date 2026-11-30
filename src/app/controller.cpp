@@ -53,12 +53,18 @@
 #include <KPropertiesDialog>
 #include <QCollator>
 #include "desktopicons.h"
+#include "previewprovider.h"
+#include <QQmlEngine>
 #include <KDesktopFile>
 #include <QDrag>
 #include <QMimeData>
 #include <cmath>
+#include <QDateTime>
+#include <QTableWidget>
+#include <QHeaderView>
 
 using namespace Fences;
+static const char *const BeforeRestore="Before last restore";
 namespace {
 QVariantMap itemRecord(const QString &path,const QString &url) {
     static QMimeDatabase mime;
@@ -70,7 +76,11 @@ QVariantMap itemRecord(const QString &path,const QString &url) {
         if(!file.readName().isEmpty())name=file.readName();
         if(!file.readIcon().isEmpty())icon=file.readIcon();
     }
-    return {{"url",url},{"name",name},{"icon",icon},{"exists",info.exists()},{"directory",info.isDir()}};
+    // "preview": KDE's preview plugins may draw a thumbnail (launchers keep their own icon).
+    // "modified" changes the preview's address, so an edited file or folder is redrawn.
+    const bool launcher=info.exists()&&mime.mimeTypeForFile(info).inherits("application/x-desktop");
+    return {{"url",url},{"name",name},{"icon",icon},{"exists",info.exists()},{"directory",info.isDir()},
+            {"preview",info.exists()&&!launcher},{"modified",info.exists()?info.lastModified().toMSecsSinceEpoch():0}};
 }
 QString asset(const QString &name) {
     const QString installed=QStandardPaths::locate(QStandardPaths::GenericDataLocation,"sector/"+name);
@@ -101,6 +111,16 @@ Controller::Controller(const QString &path,QObject *parent,const QString &deskto
     });
     watchFolders();
     if(qApp)qApp->installEventFilter(this);   // theme colour changes (themeColors)
+    // Sorting rules: notice files that appear on the desktop (debounced; a
+    // download or copy fires several events). Files already there are not "new".
+    for(const auto &name:QDir(m_desktopDirectory).entryList(QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot))m_desktopKnown.insert(name);
+    if(QFileInfo(m_desktopDirectory).isDir())m_desktopWatch.addPath(m_desktopDirectory);
+    m_desktopScan.setSingleShot(true);m_desktopScan.setInterval(800);
+    connect(&m_desktopWatch,&QFileSystemWatcher::directoryChanged,&m_desktopScan,qOverload<>(&QTimer::start));
+    connect(&m_desktopScan,&QTimer::timeout,this,&Controller::scanDesktop);
+    // Monitor setups: wait for the outputs to settle (they arrive one at a time).
+    m_setupTimer.setSingleShot(true);m_setupTimer.setInterval(1500);
+    connect(&m_setupTimer,&QTimer::timeout,this,[this]{setScreenSetup(currentScreenSetup());});
 }
 Controller::~Controller(){if(m_saveTimer.isActive())flush();stopSurfaces();}
 int Controller::rowCount(const QModelIndex &parent)const{return parent.isValid()?0:m_doc.fences.size();}
@@ -143,7 +163,12 @@ QRect Controller::displayGeometry(const Fence &f)const {
 }
 QVariantMap Controller::record(const QString &id)const {
     const Fence *f=m_doc.fence(id);if(!f)return {};
-    const auto g=displayGeometry(*f);QVariantList items;
+    // In a stack, place/size/edge/looks are the host's; contents are the tab's own.
+    const Fence *h=m_doc.fence(m_doc.tabHost(id));if(!h)h=f;
+    const auto group=m_doc.tabGroup(id);const auto shown=m_doc.activeTabOf(id);
+    QVariantList tabs;
+    if(group.size()>1)for(const auto &t:group)if(const auto*tf=m_doc.fence(t))tabs.append(QVariantMap{{"id",t},{"title",tf->title},{"active",t==shown}});
+    const auto g=displayGeometry(*h);QVariantList items;
     QVariantList crumbs;bool missing=false;
     if(!f->folder.isEmpty()){
         const auto root=folderRoot(*f),current=folderCurrent(*f);
@@ -156,21 +181,24 @@ QVariantMap Controller::record(const QString &id)const {
             crumbs.append(QVariantMap{{"name",part},{"url",QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded)}});
         }
     } else for(const auto &url:f->items)items.append(itemRecord(QUrl(url).toLocalFile(),url));
-    return {{"id",f->id},{"title",f->title},{"screen",effectiveScreen(*f)},
+    return {{"id",f->id},{"title",f->title},{"screen",effectiveScreen(*h)},
         {"x",g.x()},{"y",g.y()},{"width",g.width()},{"height",g.height()},
-        {"dock",f->dock},{"locked",f->locked},{"rolledUp",f->rolledUp},{"closed",f->closed},
-        {"followTheme",f->appearance.followTheme},{"color",f->appearance.color.isEmpty()?"#30343b":f->appearance.color},
-        {"opacity",f->appearance.opacity<0?m_doc.settings.defaultOpacity:f->appearance.opacity},
-        {"opacitySetting",f->appearance.opacity},{"titleCentered",f->titleCentered},{"titleButtons",f->titleButtons},{"hiddenTitleOpacity",f->hiddenTitleOpacity},{"hiddenTitle",f->hiddenTitle},{"hiddenOpacity",f->hiddenOpacity},
+        {"dock",h->dock},{"locked",h->locked},{"rolledUp",h->rolledUp},{"closed",h->closed},
+        {"tabs",tabs},{"tabHidden",group.size()>1&&shown!=id},{"tabHost",h->id},
+        {"followTheme",h->appearance.followTheme},{"color",h->appearance.color.isEmpty()?"#30343b":h->appearance.color},
+        {"opacity",h->appearance.opacity<0?m_doc.settings.defaultOpacity:h->appearance.opacity},
+        {"opacitySetting",h->appearance.opacity},{"titleCentered",h->titleCentered},{"titleButtons",h->titleButtons},{"hiddenTitleOpacity",h->hiddenTitleOpacity},{"hiddenTitle",h->hiddenTitle},{"hiddenOpacity",h->hiddenOpacity},
         {"iconSize",f->iconSize>0?f->iconSize:m_doc.settings.iconSize>0?m_doc.settings.iconSize
             :desktopIconSize(qMax(0,int(QGuiApplication::screens().indexOf(findScreen(f->screen)))))},{"iconSizeSetting",f->iconSize},
         {"folder",f->folder},{"folderOpensInDolphin",f->folderOpensInDolphin},{"crumbs",crumbs},{"folderMissing",missing},
-        {"busy",!m_fenceDialogs.value(id).isNull()||!m_fenceMenus.value(id).isNull()},{"items",items}};
+        {"busy",std::any_of(group.begin(),group.end(),[this](const QString &t){return !m_fenceDialogs.value(t).isNull()||!m_fenceMenus.value(t).isNull();})||(group.isEmpty()&&(!m_fenceDialogs.value(id).isNull()||!m_fenceMenus.value(id).isNull()))},{"items",items}};
 }
 void Controller::notifyError(const QString &s){m_error=s;emit errorChanged();qWarning().noquote()<<s;}
 void Controller::saveSoon(){if(!m_blocked)m_saveTimer.start();}
 bool Controller::flush(){
     m_saveTimer.stop();if(m_blocked)return false;
+    // Keep this monitor setup's layout current so we can come back to it.
+    if(m_doc.settings.layoutPerSetup&&!m_setupKey.isEmpty())m_doc.rememberSetup(m_setupKey,QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     QString error;if(!m_store.save(m_doc,&error)){notifyError(error);return false;}return true;
 }
 bool Controller::isDesktopItem(const QString &input) const {
@@ -222,7 +250,7 @@ void Controller::adoptDesktopEntries(){
 }
 QStringList Controller::DesktopAssignments() const {
     QStringList urls;
-    for(const auto &f:m_doc.fences)if(!f.closed&&f.folder.isEmpty())
+    for(const auto &f:m_doc.fences)if(!m_doc.fence(m_doc.tabHost(f.id))->closed&&f.folder.isEmpty())
         for(const auto &url:f.items)if(isDesktopItem(url))urls.append(FenceDocument::normalizeUrl(url));
     urls.removeDuplicates();urls.sort();return urls;
 }
@@ -245,8 +273,19 @@ void Controller::syncDesktopHiding(){
     if(m_hiding->apply(names,&error))m_hidingApplied=names;
     else notifyError("Could not update the desktop's hidden-icon list: "+error);
 }
+bool Controller::ToggleQuickHide(){
+    if(!m_doc.settings.quickHide&&!m_quickHidden)return false;
+    SetQuickHidden(!m_quickHidden);return m_quickHidden;
+}
+void Controller::SetQuickHidden(bool hidden){
+    if(m_quickHidden==hidden)return;
+    // Close sector menus/dialogs' visual anchor first; the fences themselves just go out of sight.
+    if(hidden)for(const auto &m:std::as_const(m_fenceMenus))if(m)m->close();
+    m_quickHidden=hidden;emit quickHiddenChanged();
+}
 bool Controller::DrawFence(){
     if(m_blocked||m_itemDragActive)return false;
+    SetQuickHidden(false); // drawing a new sector shows the others again
     setDrawing(true);return true;
 }
 void Controller::cancelDrawing(){setDrawing(false);}
@@ -283,11 +322,12 @@ void Controller::changed(const QString &id){
     saveSoon();
     if(m_itemDragActive){m_deferredChange=true;return;}
     int i=m_doc.indexOf(id);
-    if(i>=0)emit dataChanged(index(i),index(i),{RecordRole});
+    if(i>=0&&m_doc.tabGroup(id).size()<2)emit dataChanged(index(i),index(i),{RecordRole});
     else if(rowCount())emit dataChanged(index(0),index(rowCount()-1),{RecordRole});
 }
 QString Controller::CreateFence(){
     if(m_blocked||m_itemDragActive)return {};
+    SetQuickHidden(false);
     QScreen *s=QGuiApplication::primaryScreen();
     const int offset=(rowCount()%6)*32;
     const QSize area=s?s->geometry().size():QSize(1920,1080);
@@ -308,11 +348,14 @@ QString Controller::CreateFenceAt(const QString &screen,int x,int y,int width,in
     return id;
 }
 bool Controller::Rename(const QString &id,const QString &s){if(m_blocked||!m_doc.setTitle(id,s))return false;changed(id);return true;}
-bool Controller::Dock(const QString &id,const QString &s){if(m_blocked||!m_doc.setDock(id,s))return false;changed(id);return true;}
-bool Controller::Lock(const QString &id,bool b){if(m_blocked||!m_doc.setLocked(id,b))return false;changed(id);return true;}
-bool Controller::RollUp(const QString &id,bool b){if(m_blocked||!m_doc.setRolledUp(id,b))return false;changed(id);return true;}
-bool Controller::CloseFence(const QString &id){if(m_blocked||!m_doc.setClosed(id,true))return false;changed(id);return true;}
-bool Controller::Reopen(const QString &id){if(m_blocked||!m_doc.setClosed(id,false))return false;changed(id);return true;}
+bool Controller::Dock(const QString &id,const QString &s){if(m_blocked||!m_doc.setDock(m_doc.tabHost(id),s))return false;changed();return true;}
+bool Controller::Lock(const QString &id,bool b){
+    // A stack locks as a whole: place and every tab's contents.
+    const auto group=m_doc.tabGroup(id);if(m_blocked||group.isEmpty())return false;
+    for(const auto &t:group)m_doc.setLocked(t,b);changed();return true;}
+bool Controller::RollUp(const QString &id,bool b){if(m_blocked||!m_doc.setRolledUp(m_doc.tabHost(id),b))return false;changed();return true;}
+bool Controller::CloseFence(const QString &id){if(m_blocked||!m_doc.setClosed(m_doc.tabHost(id),true))return false;changed();return true;}
+bool Controller::Reopen(const QString &id){if(m_blocked||!m_doc.setClosed(m_doc.tabHost(id),false))return false;changed();return true;}
 bool Controller::Forget(const QString &id){
     if(m_blocked||m_itemDragActive)return false;int i=m_doc.indexOf(id);if(i<0||m_doc.fences[i].locked)return false;
     beginRemoveRows({},i,i);m_doc.removeFence(id);endRemoveRows();changed();return true;
@@ -320,7 +363,7 @@ bool Controller::Forget(const QString &id){
 int Controller::AddUrls(const QString &id,const QStringList &input){
     const auto *target=m_doc.fence(id);
     // Folder fences hold real files: drops there ask Move / Copy / Link instead.
-    if(m_blocked||!target||target->locked||target->closed||!target->folder.isEmpty())return 0;
+    if(m_blocked||!target||target->locked||m_doc.fence(m_doc.tabHost(id))->closed||!target->folder.isEmpty())return 0;
     // Drops and D-Bus callers may send human-readable URLs; the document stores strict encoded ones.
     QStringList urls;for(const auto &u:input){const QUrl url(u,QUrl::TolerantMode);if(url.isValid())urls<<url.toString(QUrl::FullyEncoded);}
     int n=0;
@@ -393,12 +436,13 @@ bool Controller::SetOption(const QString &key,const QString &value){
 bool Controller::SetAppearance(const QString &id,bool follow,const QString &color,double opacity){
     if(m_blocked||!m_doc.fence(id))return false;
     if(!QColor(color).isValid()||!std::isfinite(opacity))return false;
-    m_doc.setColor(id,color);m_doc.setOpacity(id,opacity);m_doc.setFollowTheme(id,follow);changed(id);return true;
+    const auto h=m_doc.tabHost(id); // a stack shares one look: its host's
+    m_doc.setColor(h,color);m_doc.setOpacity(h,opacity);m_doc.setFollowTheme(h,follow);changed();return true;
 }
-bool Controller::ResetAppearance(const QString &id){if(m_blocked||!m_doc.resetAppearance(id))return false;changed(id);return true;}
-bool Controller::SetOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setOpacity(id,opacity))return false;changed(id);return true;}
-bool Controller::SetTitleCentered(const QString &id,bool on){if(m_blocked||!m_doc.setTitleCentered(id,on))return false;changed(id);return true;}
-bool Controller::SetTitleButtons(const QString &id,bool on){if(m_blocked||!m_doc.setTitleButtons(id,on))return false;changed(id);return true;}
+bool Controller::ResetAppearance(const QString &id){if(m_blocked||!m_doc.resetAppearance(m_doc.tabHost(id)))return false;changed();return true;}
+bool Controller::SetOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setOpacity(m_doc.tabHost(m_doc.tabHost(id)),opacity))return false;changed();return true;}
+bool Controller::SetTitleCentered(const QString &id,bool on){if(m_blocked||!m_doc.setTitleCentered(m_doc.tabHost(m_doc.tabHost(id)),on))return false;changed();return true;}
+bool Controller::SetTitleButtons(const QString &id,bool on){if(m_blocked||!m_doc.setTitleButtons(m_doc.tabHost(m_doc.tabHost(id)),on))return false;changed();return true;}
 void Controller::setDesktopConfigPath(const QString &path){m_desktopConfigPath=path;readDesktopConfig();}
 void Controller::readDesktopConfig(){
     // Re-read on every 3 s refresh: small file, and Plasma saves it by replacing it.
@@ -538,12 +582,126 @@ void Controller::chooseFolder(const QString &id){
     connect(dialog,&QFileDialog::fileSelected,this,[this,id](const QString &path){SetFolder(id,QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded));});
     dialog->open();
 }
-bool Controller::SetHiddenTitleOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setHiddenTitleOpacity(id,opacity))return false;changed(id);return true;}
-bool Controller::SetTitleStyle(const QString &id,const QString &style){if(m_blocked||!m_doc.setTitleStyle(id,style))return false;changed(id);return true;}
-bool Controller::SetHiddenOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setHiddenOpacity(id,opacity))return false;changed(id);return true;}
-bool Controller::SetHiddenTitle(const QString &id,bool show){if(m_blocked||!m_doc.setHiddenTitle(id,show))return false;changed(id);return true;}
+bool Controller::SetHiddenTitleOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setHiddenTitleOpacity(m_doc.tabHost(m_doc.tabHost(id)),opacity))return false;changed();return true;}
+bool Controller::SetTitleStyle(const QString &id,const QString &style){if(m_blocked||!m_doc.setTitleStyle(m_doc.tabHost(m_doc.tabHost(id)),style))return false;changed();return true;}
+bool Controller::SetHiddenOpacity(const QString &id,double opacity){if(m_blocked||!m_doc.setHiddenOpacity(m_doc.tabHost(m_doc.tabHost(id)),opacity))return false;changed();return true;}
+bool Controller::SetHiddenTitle(const QString &id,bool show){if(m_blocked||!m_doc.setHiddenTitle(m_doc.tabHost(m_doc.tabHost(id)),show))return false;changed();return true;}
 QString Controller::State()const{return QString::fromUtf8(m_doc.toJson());}
-void Controller::moveFence(const QString &id,double x,double y,bool finished){
+// ---- Tabs ----
+bool Controller::AddTab(const QString &target,const QString &sector){
+    if(m_blocked||m_itemDragActive||!m_doc.addTab(target,sector))return false;
+    for(const auto &t:m_doc.tabGroup(target))if(auto*d=m_fenceDialogs.value(t).data())d->close();
+    changed();return true;
+}
+bool Controller::DetachTab(const QString &id){
+    if(m_blocked||m_itemDragActive)return false;
+    const auto host=m_doc.tabHost(id);const auto*h=m_doc.fence(host);if(!h||m_doc.tabGroup(id).size()<2||h->locked)return false;
+    // Out beside the stack, never on top of it.
+    QScreen *s=findScreen(h->screen);const QSize area=s?s->geometry().size():QSize(1920,1080);
+    QRect r=displayGeometry(*h).translated(40,40);r.setSize(h->geometry.size());
+    r=Geometry::clamped(r,area);
+    if(!m_doc.detachTab(id,r))return false;
+    if(m_doc.settings.snapToFences)if(const auto*f=m_doc.fence(id))m_doc.setGeometry(id,Geometry::avoidOverlap(f->geometry,neighbours(*f),area));
+    changed();return true;
+}
+bool Controller::SetActiveTab(const QString &id){if(m_blocked||!m_doc.setActiveTab(id))return false;changed();return true;}
+QString Controller::tabTargetAt(const QString &screen,double x,double y,const QString &dragged) const {
+    const auto own=m_doc.tabGroup(dragged);
+    const auto*d=m_doc.fence(m_doc.tabHost(dragged));if(!d||d->locked||m_quickHidden)return {};
+    for(const auto &f:m_doc.fences){
+        if(m_doc.tabHost(f.id)!=f.id||own.contains(f.id)||f.closed||f.locked||effectiveScreen(f)!=screen)continue;
+        const auto r=displayGeometry(f);
+        if(QRectF(r.x(),r.y(),r.width(),38).contains(x,y))return m_doc.activeTabOf(f.id);
+    }
+    return {};
+}
+// ---- Sorting rules ----
+QString Controller::Rules() const {
+    QJsonArray list;for(const auto &r:m_doc.rules)list.append(r.toJson());
+    return QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact));
+}
+bool Controller::SetRules(const QString &json){
+    if(m_blocked)return false;
+    const auto d=QJsonDocument::fromJson(json.toUtf8());if(!d.isArray())return false;
+    QList<SortRule> rules;
+    for(const auto &v:d.array()){const auto r=SortRule::fromJson(v.toObject());if(!r)return false;rules<<*r;}
+    m_doc.rules=rules;saveSoon();return true;
+}
+bool Controller::acceptsSorting(const QString &id) const {
+    const auto*f=m_doc.fence(id);const auto*h=m_doc.fence(m_doc.tabHost(id));
+    return f&&h&&f->folder.isEmpty()&&!f->locked&&!h->closed; // shortcut sectors only: nothing moves on disk
+}
+bool Controller::sortEntry(const QString &path){
+    const auto url=FenceDocument::normalizeUrl(QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded));
+    if(url.isEmpty()||!QFileInfo::exists(path))return false;
+    for(const auto &f:m_doc.fences)if(f.items.contains(url))return false; // already in a sector
+    const auto target=SortRule::firstMatchForFile(m_doc.rules,path,[this](const QString &id){return acceptsSorting(id);});
+    return !target.isEmpty()&&AddUrls(target,{url})>0;
+}
+void Controller::scanDesktop(){
+    QSet<QString> now;
+    for(const auto &name:QDir(m_desktopDirectory).entryList(QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot))now.insert(name);
+    const auto known=m_desktopKnown;m_desktopKnown=now;
+    if(m_blocked||m_doc.rules.isEmpty())return;
+    QStringList fresh;for(const auto &name:now)if(!known.contains(name)&&!SortRule::isTransientName(name))fresh<<name;
+    fresh.sort();
+    for(const auto &name:fresh)sortEntry(m_desktopDirectory+"/"+name);
+}
+int Controller::SortDesktopNow(){
+    if(m_blocked||m_itemDragActive)return 0;
+    // Icons the user hid themselves (their own .hidden lines) stay out of it.
+    QSet<QString> hidden;QFile list(m_desktopDirectory+"/.hidden");
+    if(list.open(QIODevice::ReadOnly))for(const auto &line:list.readAll().split('\n'))if(!line.trimmed().isEmpty())hidden.insert(QString::fromUtf8(line.trimmed()));
+    const auto owned=m_hiding?m_hiding->owned():QStringList();
+    int n=0;
+    auto names=QDir(m_desktopDirectory).entryList(QDir::AllEntries|QDir::System|QDir::NoDotAndDotDot);names.sort();
+    for(const auto &name:names){
+        if(SortRule::isTransientName(name)||(hidden.contains(name)&&!owned.contains(name)))continue;
+        if(sortEntry(m_desktopDirectory+"/"+name))++n;
+    }
+    return n;
+}
+// ---- Layout snapshots ----
+QString Controller::Layouts() const {
+    QJsonArray list;
+    for(const auto &snap:m_doc.snapshots)if(!snap.name.isEmpty())
+        list.append(QJsonObject{{"name",snap.name},{"saved",snap.saved},{"sectors",int(snap.fences.size())}});
+    return QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact));
+}
+bool Controller::SaveLayout(const QString &name){
+    if(m_blocked||!m_doc.saveSnapshot(name,QDateTime::currentDateTimeUtc().toString(Qt::ISODate)))return false;
+    saveSoon();return true;
+}
+bool Controller::RestoreLayout(const QString &name){
+    if(m_blocked||m_itemDragActive||!m_doc.snapshot(name))return false;
+    const auto chosen=m_doc.snapshot(name)->name;
+    if(chosen!=QLatin1String(BeforeRestore))m_doc.saveSnapshot(BeforeRestore,QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    // Sectors may come and go: close their windows and rebuild the model.
+    for(const auto &d:std::as_const(m_fenceDialogs))if(d)d->close();
+    for(const auto &m:std::as_const(m_fenceMenus))if(m)m->close();
+    beginResetModel();m_doc.restoreSnapshot(chosen);m_browse.clear();endResetModel();
+    watchFolders();changed();
+    return true;
+}
+bool Controller::RenameLayout(const QString &from,const QString &to){if(m_blocked||!m_doc.renameSnapshot(from,to))return false;saveSoon();return true;}
+bool Controller::DeleteLayout(const QString &name){if(m_blocked||!m_doc.removeSnapshot(name))return false;saveSoon();return true;}
+QString Controller::currentScreenSetup(){
+    QStringList parts;
+    for(auto*s:QGuiApplication::screens()){const auto g=s->geometry();parts<<QString("%1 %2x%3+%4+%5").arg(s->name()).arg(g.width()).arg(g.height()).arg(g.x()).arg(g.y());}
+    parts.sort();return parts.join("; ");
+}
+void Controller::setScreenSetup(const QString &key){
+    if(key.isEmpty()||key==m_setupKey)return;
+    const auto previous=m_setupKey;
+    const auto now=QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    if(!previous.isEmpty()&&m_doc.settings.layoutPerSetup)m_doc.rememberSetup(previous,now);
+    m_setupKey=key;
+    if(previous.isEmpty()||m_blocked)return;
+    if(m_doc.settings.layoutPerSetup&&m_doc.applySetup(key))changed();
+    else saveSoon();
+}
+void Controller::moveFence(const QString &input,double x,double y,bool finished){
+    const QString id=m_doc.tabHost(input); // a stack moves as one
     const auto *f=m_doc.fence(id);if(m_blocked||!f||f->locked||!std::isfinite(x)||!std::isfinite(y))return;
     auto *s=findScreen(f->screen);const QSize area=s?s->geometry().size():QSize(1920,1080);
     QRect r=f->geometry;r.moveTopLeft(QPoint(qRound(x),qRound(y)));
@@ -561,7 +719,8 @@ void Controller::moveFence(const QString &id,double x,double y,bool finished){
     }
     changed(id);
 }
-void Controller::resizeFence(const QString &id,double w,double h){
+void Controller::resizeFence(const QString &input,double w,double h){
+    const QString id=m_doc.tabHost(input);
     const auto*f=m_doc.fence(id);if(m_blocked||!f||f->locked||f->rolledUp||!std::isfinite(w)||!std::isfinite(h))return;
     QRect r=f->geometry;r.setSize(QSize(qMax(MinWidth,qRound(w)),qMax(MinHeight,qRound(h))));
     if(m_doc.settings.snapToFences)r.setSize(Geometry::snapSize(r,neighbours(*f),m_doc.settings.snapThreshold,QSize(MinWidth,MinHeight)));
@@ -570,7 +729,8 @@ void Controller::resizeFence(const QString &id,double w,double h){
 QList<QRect> Controller::neighbours(const Fence &f) const {
     // Other open fences on the same screen, where they are drawn.
     QList<QRect> rects;
-    for(const auto &o:m_doc.fences)if(o.id!=f.id&&!o.closed&&o.screen==f.screen)rects<<displayGeometry(o);
+    const auto own=m_doc.tabGroup(f.id);
+    for(const auto &o:m_doc.fences)if(!own.contains(o.id)&&m_doc.tabHost(o.id)==o.id&&!o.closed&&o.screen==f.screen)rects<<displayGeometry(o);
     return rects;
 }
 void Controller::PanelGeometry(const QString &json){
@@ -594,8 +754,11 @@ void Controller::observePanels(){
 }
 void Controller::startSurfaces(){
     if(m_surfacesEnabled)return;m_surfacesEnabled=true;rebuildSurfaces();if(!qEnvironmentVariableIsSet("PLASMA_FENCES_NO_OBSERVER"))observePanels();
-    connect(qApp,&QGuiApplication::screenAdded,this,[this](QScreen*){rebuildSurfaces();});
-    connect(qApp,&QGuiApplication::screenRemoved,this,[this](QScreen*){rebuildSurfaces();});
+    m_setupKey=currentScreenSetup(); // the saved sectors are the newest layout for this setup
+    connect(qApp,&QGuiApplication::screenAdded,this,[this](QScreen*s){rebuildSurfaces();m_setupTimer.start();
+        connect(s,&QScreen::geometryChanged,&m_setupTimer,qOverload<>(&QTimer::start));});
+    connect(qApp,&QGuiApplication::screenRemoved,this,[this](QScreen*){rebuildSurfaces();m_setupTimer.start();});
+    for(auto*s:QGuiApplication::screens())connect(s,&QScreen::geometryChanged,&m_setupTimer,qOverload<>(&QTimer::start));
 }
 void Controller::rebuildSurfaces(){
     for(auto *s:QGuiApplication::screens()) {
@@ -610,6 +773,7 @@ void Controller::rebuildSurfaces(){
         layer->setActivateOnShow(false);layer->setExclusiveZone(-1);
         layer->setScreen(s);layer->setAnchors(W::Anchors(W::AnchorLeft)|W::AnchorRight|W::AnchorTop|W::AnchorBottom);
         layer->setDesiredSize(QSize(0,0));v->resize(s->size());
+        v->engine()->addImageProvider("sectorpreview",new PreviewProvider); // engine owns it
         v->rootContext()->setContextProperty("fencesBackend",this);
         v->rootContext()->setContextProperty("outputName",s->name());
         m_surfaces.insert(s->name(),v);
@@ -731,20 +895,21 @@ void Controller::renameFenceDialog(const QString &id){
 }
 void Controller::fenceMenu(const QString &id,double globalX,double globalY){
     const auto*f=m_doc.fence(id);if(m_blocked||!f)return;
+    const auto*g=m_doc.fence(m_doc.tabHost(id)); // a stack's place, edge and looks are its host's
     auto*menu=new QMenu;menu->setAttribute(Qt::WA_DeleteOnClose);
     auto option=[menu](const QString &text,bool checked,bool enabled=true){
         auto*a=menu->addAction(text);a->setCheckable(true);a->setChecked(checked);a->setEnabled(enabled);return a;};
-    auto*rename=menu->addAction(QIcon::fromTheme("edit-rename"),"Rename…");rename->setEnabled(!f->locked);
+    auto*rename=menu->addAction(QIcon::fromTheme("edit-rename"),"Rename…");rename->setEnabled(!g->locked);
     connect(rename,&QAction::triggered,this,[this,id]{renameFenceDialog(id);});
     menu->addSeparator();
-    auto*lock=option("Lock position and contents",f->locked);lock->setIcon(QIcon::fromTheme("object-locked"));
+    auto*lock=option("Lock position and contents",g->locked);lock->setIcon(QIcon::fromTheme("object-locked"));
     connect(lock,&QAction::toggled,this,[this,id](bool on){Lock(id,on);});
-    auto*roll=option("Roll up",f->rolledUp);roll->setIcon(QIcon::fromTheme("arrow-up"));
+    auto*roll=option("Roll up",g->rolledUp);roll->setIcon(QIcon::fromTheme("arrow-up"));
     connect(roll,&QAction::toggled,this,[this,id](bool on){RollUp(id,on);});
-    auto*edges=menu->addMenu(QIcon::fromTheme("view-split-left-right"),"Auto-hide at edge");edges->setEnabled(!f->locked);
+    auto*edges=menu->addMenu(QIcon::fromTheme("view-split-left-right"),"Auto-hide at edge");edges->setEnabled(!g->locked);
     auto*edgeGroup=new QActionGroup(edges);
     for(const auto &[edge,label]:QList<QPair<QString,QString>>{{"none","Off"},{"left","Left"},{"right","Right"},{"top","Top"},{"bottom","Bottom"}}){
-        auto*a=edges->addAction(label);a->setCheckable(true);a->setChecked(f->dock==edge);edgeGroup->addAction(a);
+        auto*a=edges->addAction(label);a->setCheckable(true);a->setChecked(g->dock==edge);edgeGroup->addAction(a);
         connect(a,&QAction::triggered,this,[this,id,edge]{Dock(id,edge);});
     }
     menu->addSeparator();
@@ -753,7 +918,7 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
     auto*opacityGroup=new QActionGroup(look);bool preset=false;
     auto addOpacity=[&](const QString &label,double value){
         auto*a=look->addAction(label);a->setCheckable(true);opacityGroup->addAction(a);
-        const bool current=qAbs(f->appearance.opacity-value)<0.005;a->setChecked(current);preset|=current;
+        const bool current=qAbs(g->appearance.opacity-value)<0.005;a->setChecked(current);preset|=current;
         connect(a,&QAction::triggered,this,[this,id,value]{SetOpacity(id,value);});
     };
     addOpacity(QString("Default (%1% opaque)").arg(qRound(m_doc.settings.defaultOpacity*100)),-1);
@@ -761,10 +926,10 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
     addOpacity("Solid",1);addOpacity("Light — 85%",.85);addOpacity("Medium — 65%",.65);
     addOpacity("Sheer — 40%",.4);addOpacity("Faint — 20%",.2);addOpacity("Clear — outline only",0);
     look->addSeparator();
-    auto*custom=look->addAction(preset?QString("Custom…"):QString("Custom (%1%)…").arg(qRound(f->appearance.opacity*100)));
+    auto*custom=look->addAction(preset?QString("Custom…"):QString("Custom (%1%)…").arg(qRound(g->appearance.opacity*100)));
     custom->setCheckable(true);custom->setChecked(!preset);opacityGroup->addAction(custom);
     connect(custom,&QAction::triggered,this,[this,id]{
-        const auto*fence=m_doc.fence(id);if(!fence)return;
+        const auto*fence=m_doc.fence(m_doc.tabHost(id));if(!fence)return;
         auto*d=new QInputDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Fence transparency");
         d->setInputMode(QInputDialog::IntInput);d->setLabelText("Opacity (0 = clear, 100 = solid):");d->setIntRange(0,100);
         d->setIntValue(qRound((fence->appearance.opacity<0?m_doc.settings.defaultOpacity:fence->appearance.opacity)*100));
@@ -788,17 +953,17 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
             connect(d,&QInputDialog::intValueSelected,this,[id,apply](int v){apply(id,v/100.0);});d->open();widenPrompt(d);
         });
     };
-    hiddenPresets("Bar while hidden",f->hiddenOpacity,"Bar opacity while hidden (10 = faint, 100 = solid):",
+    hiddenPresets("Bar while hidden",g->hiddenOpacity,"Bar opacity while hidden (10 = faint, 100 = solid):",
                   [this](const QString &fence,double v){SetHiddenOpacity(fence,v);});
-    hiddenPresets("Name on the hidden bar",f->hiddenTitleOpacity,"Name opacity on the hidden bar (10 = faint, 100 = solid):",
+    hiddenPresets("Name on the hidden bar",g->hiddenTitleOpacity,"Name opacity on the hidden bar (10 = faint, 100 = solid):",
                   [this](const QString &fence,double v){SetHiddenTitleOpacity(fence,v);});
     auto*title=menu->addMenu(QIcon::fromTheme("format-text-bold"),"Title bar");
-    auto*centred=title->addAction("Centre the name");centred->setCheckable(true);centred->setChecked(f->titleCentered);
+    auto*centred=title->addAction("Centre the name");centred->setCheckable(true);centred->setChecked(g->titleCentered);
     connect(centred,&QAction::toggled,this,[this,id](bool on){SetTitleCentered(id,on);});
-    auto*buttonsShown=title->addAction("Show buttons (lock, roll up, settings, close)");buttonsShown->setCheckable(true);buttonsShown->setChecked(f->titleButtons);
+    auto*buttonsShown=title->addAction("Show buttons (lock, roll up, settings, close)");buttonsShown->setCheckable(true);buttonsShown->setChecked(g->titleButtons);
     connect(buttonsShown,&QAction::toggled,this,[this,id](bool on){SetTitleButtons(id,on);});
     title->addSection("While hidden at an edge");
-    auto*hidden=title->addAction("Show name while hidden at an edge");hidden->setCheckable(true);hidden->setChecked(f->hiddenTitle);
+    auto*hidden=title->addAction("Show name while hidden at an edge");hidden->setCheckable(true);hidden->setChecked(g->hiddenTitle);
     connect(hidden,&QAction::toggled,this,[this,id](bool on){SetHiddenTitle(id,on);});
     // Icon size: follow the global setting (the desktop's size by default), presets, custom.
     auto*sizes=menu->addMenu(QIcon::fromTheme("zoom-in"),"Icon size");
@@ -815,6 +980,9 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
     sizes->addSeparator();
     auto*customSize=sizes->addAction(sizePreset?QString("Custom…"):QString("Custom (%1 px)…").arg(f->iconSize));
     customSize->setCheckable(true);customSize->setChecked(!sizePreset);sizeGroup->addAction(customSize);
+    sizes->addSeparator();
+    auto*previews=sizes->addAction("Show previews (all sectors)");previews->setCheckable(true);previews->setChecked(m_doc.settings.showPreviews);
+    connect(previews,&QAction::toggled,this,[this](bool on){SetOption("showPreviews",on?"true":"false");});
     connect(customSize,&QAction::triggered,this,[this,id,globalPx]{
         const auto*fence=m_doc.fence(id);if(!fence)return;
         auto*d=new QInputDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Fence icon size");
@@ -838,8 +1006,44 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
             if(const auto*fence=m_doc.fence(id))openItem(QUrl::fromLocalFile(folderCurrent(*fence)).toString());});
     }
     menu->addSeparator();
+    // Tabs: stack this sector into another, or take it out of its stack.
+    {   const auto own=m_doc.tabGroup(id);
+        auto*tabTo=menu->addMenu(QIcon::fromTheme("tab-new"),"Add as tab to");tabTo->setEnabled(!g->locked);
+        for(const auto &o:m_doc.fences){
+            if(m_doc.tabHost(o.id)!=o.id||own.contains(o.id)||o.locked)continue;
+            QStringList names;for(const auto &t:m_doc.tabGroup(o.id))if(const auto*tf=m_doc.fence(t))names<<tf->title;
+            auto*a=tabTo->addAction(names.join(" · ")+(o.closed?" (closed)":""));
+            connect(a,&QAction::triggered,this,[this,target=o.id,id]{AddTab(target,id);});
+        }
+        if(tabTo->isEmpty())tabTo->setEnabled(false);
+        if(own.size()>1){auto*detach=menu->addAction(QIcon::fromTheme("tab-detach"),"Detach tab");detach->setEnabled(!g->locked);
+            connect(detach,&QAction::triggered,this,[this,id]{DetachTab(id);});}
+    }
+    menu->addSeparator();
+    // Sorting rules for this sector (shortcut sectors only: nothing moves on disk).
+    auto*sorting=menu->addAction(QIcon::fromTheme("view-sort"),"Sorting rules…");sorting->setEnabled(f->folder.isEmpty());
+    if(!f->folder.isEmpty())sorting->setToolTip("Folder sectors show a real folder; rules only add shortcuts.");
+    connect(sorting,&QAction::triggered,this,[this,id]{openRulesDialog(id);});
+    // Layouts: save the whole arrangement, or go back to a saved one.
+    auto*layouts=menu->addMenu(QIcon::fromTheme("view-grid"),"Layouts");
+    connect(layouts->addAction(QIcon::fromTheme("document-save"),"Save current layout…"),&QAction::triggered,this,[this]{
+        auto*d=new QInputDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Save layout");
+        d->setLabelText("Name for this layout (sectors, positions, looks and icons):");
+        connect(d,&QInputDialog::textValueSelected,this,[this](const QString &name){
+            if(m_doc.snapshot(name)&&QMessageBox::question(nullptr,"Replace layout?",QString("Replace the saved layout “%1”?").arg(FenceDocument::sanitizeSnapshotName(name)))!=QMessageBox::Yes)return;
+            SaveLayout(name);});
+        d->open();widenPrompt(d);});
+    const auto saved=m_doc.snapshotNames();
+    if(!saved.isEmpty())layouts->addSection("Restore");
+    for(const auto &name:saved)connect(layouts->addAction(name),&QAction::triggered,this,[this,name]{
+        if(QMessageBox::question(nullptr,"Restore layout?",QString("Replace your sectors with “%1”?\n\nYour current layout is kept as “%2”.").arg(name,BeforeRestore))==QMessageBox::Yes)RestoreLayout(name);});
+    layouts->addSeparator();
+    connect(layouts->addAction(QIcon::fromTheme("configure"),"Manage layouts…"),&QAction::triggered,this,[this]{openLayoutsDialog();});
+    menu->addSeparator();
     connect(menu->addAction(QIcon::fromTheme("configure"),"Fence settings…"),&QAction::triggered,this,[this,id]{openFenceSettings(id);});
     connect(menu->addAction(QIcon::fromTheme("list-add"),"New fence…"),&QAction::triggered,this,[this]{DrawFence();});
+    if(m_doc.settings.quickHide)connect(menu->addAction(QIcon::fromTheme("view-hidden"),"Hide all sectors (Meta+Shift+D)"),&QAction::triggered,this,[this]{
+        QTimer::singleShot(0,this,[this]{SetQuickHidden(true);});});
     menu->addSeparator();
     connect(menu->addAction(QIcon::fromTheme("window-close"),"Close fence (keep files)"),&QAction::triggered,this,[this,id]{CloseFence(id);});
     // Anchor the popup to the fence surface so the compositor places it beside the pointer.
@@ -853,12 +1057,13 @@ void Controller::fenceMenu(const QString &id,double globalX,double globalY){
 }
 void Controller::openFenceSettings(const QString &id){
     const auto*f=m_doc.fence(id);if(!f)return;
+    const auto*g=m_doc.fence(m_doc.tabHost(id));
     if(auto*d=m_fenceDialogs.value(id).data()){d->show();d->raise();return;}
     auto*d=new QDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Fence settings");m_fenceDialogs.insert(id,d);
     auto*l=new QVBoxLayout(d);auto*form=new QFormLayout;l->addLayout(form);
     auto*title=new QLineEdit(f->title);form->addRow("Title",title);
-    auto*dock=new QComboBox;dock->addItems({"none","left","right","top","bottom"});dock->setCurrentText(f->dock);form->addRow("Auto-hide edge",dock);
-    auto*locked=new QCheckBox("Lock position and contents");locked->setChecked(f->locked);form->addRow(locked);
+    auto*dock=new QComboBox;dock->addItems({"none","left","right","top","bottom"});dock->setCurrentText(g->dock);form->addRow("Auto-hide edge",dock);
+    auto*locked=new QCheckBox("Lock position and contents");locked->setChecked(g->locked);form->addRow(locked);
     // Shows: empty = the shortcuts dropped in; a path = that folder's contents.
     auto*folderRow=new QHBoxLayout;auto*folderPath=new QLineEdit(folderRoot(*f));folderPath->setPlaceholderText("Shortcuts you drop in");folderPath->setClearButtonEnabled(true);
     auto*browse=new QPushButton(QIcon::fromTheme("document-open-folder"),"Choose…");folderRow->addWidget(folderPath);folderRow->addWidget(browse);
@@ -867,15 +1072,15 @@ void Controller::openFenceSettings(const QString &id){
     auto*folderDolphin=new QCheckBox("Open subfolders in Dolphin (instead of inside the fence)");folderDolphin->setChecked(f->folderOpensInDolphin);form->addRow(folderDolphin);
     auto*iconSize=new QSpinBox;iconSize->setRange(15,256);iconSize->setSuffix(" px");iconSize->setSpecialValueText("Default (global setting)");
     iconSize->setValue(f->iconSize>0?f->iconSize:15);form->addRow("Icon size",iconSize);
-    auto*titleCentered=new QCheckBox("Centre the name");titleCentered->setChecked(f->titleCentered);form->addRow("Title bar",titleCentered);
-    auto*titleButtons=new QCheckBox("Show buttons (lock, roll up, settings, close)");titleButtons->setChecked(f->titleButtons);form->addRow(titleButtons);
-    auto*hiddenTitle=new QCheckBox("Show name while hidden at an edge");hiddenTitle->setChecked(f->hiddenTitle);form->addRow(hiddenTitle);
-    auto*follow=new QCheckBox("Follow global theme");follow->setChecked(f->appearance.followTheme);form->addRow(follow);
-    auto*color=new QLineEdit(f->appearance.color.isEmpty()?"#30343b":f->appearance.color);form->addRow("Custom color",color);
+    auto*titleCentered=new QCheckBox("Centre the name");titleCentered->setChecked(g->titleCentered);form->addRow("Title bar",titleCentered);
+    auto*titleButtons=new QCheckBox("Show buttons (lock, roll up, settings, close)");titleButtons->setChecked(g->titleButtons);form->addRow(titleButtons);
+    auto*hiddenTitle=new QCheckBox("Show name while hidden at an edge");hiddenTitle->setChecked(g->hiddenTitle);form->addRow(hiddenTitle);
+    auto*follow=new QCheckBox("Follow global theme");follow->setChecked(g->appearance.followTheme);form->addRow(follow);
+    auto*color=new QLineEdit(g->appearance.color.isEmpty()?"#30343b":g->appearance.color);form->addRow("Custom color",color);
     auto*choose=new QPushButton("Choose color…");form->addRow(choose);connect(choose,&QPushButton::clicked,d,[color,d]{auto c=QColorDialog::getColor(QColor(color->text()),d);if(c.isValid())color->setText(c.name());});
-    auto*opacity=new QDoubleSpinBox;opacity->setRange(-1,1);opacity->setSingleStep(.05);opacity->setSpecialValueText("Global default");opacity->setValue(f->appearance.opacity);form->addRow("Opacity",opacity);
-    auto*hiddenOpacity=new QSpinBox;hiddenOpacity->setRange(10,100);hiddenOpacity->setSuffix("%");hiddenOpacity->setValue(qRound(f->hiddenOpacity*100));form->addRow("Opacity while hidden",hiddenOpacity);
-    auto*hiddenTitleOpacity=new QSpinBox;hiddenTitleOpacity->setRange(10,100);hiddenTitleOpacity->setSuffix("%");hiddenTitleOpacity->setValue(qRound(f->hiddenTitleOpacity*100));form->addRow("Name opacity while hidden",hiddenTitleOpacity);
+    auto*opacity=new QDoubleSpinBox;opacity->setRange(-1,1);opacity->setSingleStep(.05);opacity->setSpecialValueText("Global default");opacity->setValue(g->appearance.opacity);form->addRow("Opacity",opacity);
+    auto*hiddenOpacity=new QSpinBox;hiddenOpacity->setRange(10,100);hiddenOpacity->setSuffix("%");hiddenOpacity->setValue(qRound(g->hiddenOpacity*100));form->addRow("Opacity while hidden",hiddenOpacity);
+    auto*hiddenTitleOpacity=new QSpinBox;hiddenTitleOpacity->setRange(10,100);hiddenTitleOpacity->setSuffix("%");hiddenTitleOpacity->setValue(qRound(g->hiddenTitleOpacity*100));form->addRow("Name opacity while hidden",hiddenTitleOpacity);
     auto*reset=new QPushButton("Reset to global theme");form->addRow(reset);connect(reset,&QPushButton::clicked,d,[follow,color,opacity]{follow->setChecked(true);color->setText("#30343b");opacity->setValue(-1);});
     auto*files=new QPushButton("Add files…");form->addRow(files);connect(files,&QPushButton::clicked,d,[this,id]{addFiles(id);});
     auto*folder=new QPushButton("Add folder reference…");form->addRow(folder);connect(folder,&QPushButton::clicked,d,[this,id,d]{const auto p=QFileDialog::getExistingDirectory(d,"Choose folder");if(!p.isEmpty())AddUrls(id,{QUrl::fromLocalFile(p).toString(QUrl::FullyEncoded)});});
@@ -903,14 +1108,17 @@ void Controller::ShowSettings(){
     auto*l=new QVBoxLayout(d);auto*status=new QLabel(m_error.isEmpty()?"Desktop-only fences · references never move or delete original files.":m_error);status->setWordWrap(true);l->addWidget(status);
     connect(this,&Controller::errorChanged,status,[this,status]{status->setText(m_error);});
     auto*list=new QListWidget;l->addWidget(list);
-    auto refresh=[this,list]{QString selected=list->currentItem()?list->currentItem()->data(Qt::UserRole).toString():QString();list->clear();for(const auto&f:m_doc.fences){auto*i=new QListWidgetItem(f.title+(f.closed?" (closed)":""),list);i->setData(Qt::UserRole,f.id);if(f.id==selected)list->setCurrentItem(i);}if(!list->currentItem()&&list->count())list->setCurrentRow(0);};refresh();
-    connect(this,&QAbstractItemModel::rowsInserted,d,refresh);connect(this,&QAbstractItemModel::rowsRemoved,d,refresh);
+    auto refresh=[this,list]{QString selected=list->currentItem()?list->currentItem()->data(Qt::UserRole).toString():QString();list->clear();for(const auto&f:m_doc.fences){const auto host=m_doc.tabHost(f.id);const auto*hf=m_doc.fence(host);
+auto*i=new QListWidgetItem(f.title+(host!=f.id&&hf?QString(" (tab in %1)").arg(hf->title):QString())+(hf&&hf->closed?" (closed)":""),list);i->setData(Qt::UserRole,f.id);if(f.id==selected)list->setCurrentItem(i);}if(!list->currentItem()&&list->count())list->setCurrentRow(0);};refresh();
+    connect(this,&QAbstractItemModel::rowsInserted,d,refresh);connect(this,&QAbstractItemModel::rowsRemoved,d,refresh);connect(this,&QAbstractItemModel::modelReset,d,refresh);
     auto*row=new QHBoxLayout;l->addLayout(row);
     auto add=[row,d](const QString&t,auto action){auto*b=new QPushButton(t);row->addWidget(b);QObject::connect(b,&QPushButton::clicked,d,action);};
     add("New fence",[this]{CreateFence();});
     add("New folder fence…",[this]{const auto id=CreateFence();if(!id.isEmpty())chooseFolder(id);});
     add("Configure",[this,list]{if(list->currentItem())openFenceSettings(list->currentItem()->data(Qt::UserRole).toString());});
     add("Reopen",[this,list,refresh]{if(list->currentItem())Reopen(list->currentItem()->data(Qt::UserRole).toString());refresh();});
+    add("Sorting rules…",[this]{openRulesDialog();});
+    add("Layouts…",[this]{openLayoutsDialog();});
     add("Forget…",[this,list,d,refresh]{if(!list->currentItem())return;const auto id=list->currentItem()->data(Qt::UserRole).toString();if(QMessageBox::question(d,"Forget fence?","Remove this fence and its references? Original files will not be deleted.",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes){Forget(id);refresh();}});
     auto*form=new QFormLayout;l->addLayout(form);
     auto setting=[this,form,d](const QString&label,const QString&key,int minimum,int maximum,int value){auto*s=new QSpinBox;s->setRange(minimum,maximum);s->setValue(value);form->addRow(label,s);connect(s,&QSpinBox::valueChanged,d,[this,key](int v){SetOption(key,QString::number(v));});};
@@ -921,6 +1129,12 @@ void Controller::ShowSettings(){
     setting("Snap threshold (px)","snapThreshold",0,100,m_doc.settings.snapThreshold);
     {   auto*snap=new QCheckBox("Snap fences to each other (no overlapping)");snap->setChecked(m_doc.settings.snapToFences);form->addRow(snap);
         connect(snap,&QCheckBox::toggled,d,[this](bool on){SetOption("snapToFences",on?"true":"false");});
+    }
+    {   auto*previews=new QCheckBox("Show previews (file thumbnails and folder contents, like Dolphin)");previews->setChecked(m_doc.settings.showPreviews);
+        form->addRow(previews);connect(previews,&QCheckBox::toggled,d,[this](bool on){SetOption("showPreviews",on?"true":"false");});
+    }
+    {   auto*quick=new QCheckBox("Quick-hide: Ctrl+middle-click on the desktop or Meta+Shift+D hides and shows all sectors");quick->setChecked(m_doc.settings.quickHide);
+        form->addRow(quick);connect(quick,&QCheckBox::toggled,d,[this](bool on){SetOption("quickHide",on?"true":"false");if(!on)SetQuickHidden(false);});
     }
     {   // Off by default: fences keep the active theme colours like the rest of the desktop.
         auto*dim=new QCheckBox("Use inactive colours while the desktop has focus");dim->setChecked(m_doc.settings.dimWhenUnfocused);
@@ -935,4 +1149,133 @@ void Controller::ShowSettings(){
     }
     auto*opacity=new QDoubleSpinBox;opacity->setRange(.1,1);opacity->setSingleStep(.05);opacity->setValue(m_doc.settings.defaultOpacity);form->addRow("Default opacity",opacity);connect(opacity,&QDoubleSpinBox::valueChanged,d,[this](double v){SetOption("defaultOpacity",QString::number(v));});
     auto*close=new QDialogButtonBox(QDialogButtonBox::Close);l->addWidget(close);connect(close,&QDialogButtonBox::rejected,d,&QDialog::close);d->resize(560,620);d->show();
+}
+
+// ---- Sorting rules dialog ----
+void Controller::openRulesDialog(const QString &fenceId){
+    if(m_rulesDialog){m_rulesDialog->show();m_rulesDialog->raise();m_rulesDialog->activateWindow();return;}
+    auto*d=new QDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Sorting rules");m_rulesDialog=d;
+    auto*l=new QVBoxLayout(d);
+    auto*intro=new QLabel("New files on the desktop go into the first sector whose rule matches. "
+                          "Only shortcut sectors can be used, so nothing is ever moved on disk.");
+    intro->setWordWrap(true);l->addWidget(intro);
+    auto*table=new QTableWidget(0,4);table->setHorizontalHeaderLabels({"On","Match","Pattern","Sector"});
+    table->verticalHeader()->setVisible(false);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(3,QHeaderView::ResizeToContents);
+    l->addWidget(table);
+    // Match choices: the type presets, then the custom kinds.
+    struct Kind{QString label,kind,pattern,hint;};
+    QList<Kind> kinds;
+    for(const auto &key:SortRule::typePresets())kinds<<Kind{SortRule::typeLabel(key),"type",key,{}};
+    kinds<<Kind{"File extension…","extension",{},"AppImage, sh"}<<Kind{"Name pattern…","name",{},"*invoice*; Screenshot_*"}<<Kind{"MIME type…","mime",{},"image/*"};
+    auto addRow=[this,table,kinds](const SortRule &rule){
+        const int row=table->rowCount();table->insertRow(row);
+        auto*on=new QCheckBox;on->setChecked(rule.enabled);auto*cell=new QWidget;auto*cl=new QHBoxLayout(cell);cl->setContentsMargins(6,0,6,0);cl->addWidget(on);table->setCellWidget(row,0,cell);
+        auto*match=new QComboBox;for(const auto &k:kinds)match->addItem(k.label,QStringList{k.kind,k.pattern,k.hint});
+        auto*pattern=new QLineEdit;
+        int at=0;for(int i=0;i<kinds.size();++i){const auto &k=kinds[i];if(k.kind==rule.kind&&(k.kind!="type"||k.pattern==rule.pattern)){at=i;break;}}
+        match->setCurrentIndex(at);
+        auto sync=[match,pattern]{const auto data=match->currentData().toStringList();const bool custom=data[0]!="type";
+            pattern->setEnabled(custom);pattern->setPlaceholderText(custom?"e.g. "+data[2]:QString("Any %1").arg(match->currentText().toLower()));if(!custom)pattern->clear();};
+        if(rule.kind!="type")pattern->setText(rule.pattern);
+        sync();QObject::connect(match,&QComboBox::currentIndexChanged,pattern,sync);
+        table->setCellWidget(row,1,match);table->setCellWidget(row,2,pattern);
+        auto*target=new QComboBox;
+        for(const auto &f:m_doc.fences)if(f.folder.isEmpty())target->addItem(f.title+(f.closed?" (closed)":""),f.id);
+        if(!rule.fence.isEmpty()&&target->findData(rule.fence)<0)target->addItem("(sector no longer available)",rule.fence);
+        if(target->findData(rule.fence)>=0)target->setCurrentIndex(target->findData(rule.fence));
+        table->setCellWidget(row,3,target);
+    };
+    for(const auto &r:m_doc.rules)addRow(r);
+    auto rowRule=[table](int row){
+        SortRule r;
+        r.enabled=table->cellWidget(row,0)->findChild<QCheckBox*>()->isChecked();
+        const auto data=qobject_cast<QComboBox*>(table->cellWidget(row,1))->currentData().toStringList();
+        r.kind=data[0];r.pattern=r.kind=="type"?data[1]:qobject_cast<QLineEdit*>(table->cellWidget(row,2))->text().trimmed();
+        r.fence=qobject_cast<QComboBox*>(table->cellWidget(row,3))->currentData().toString();
+        return r;
+    };
+    auto rebuild=[table,addRow,rowRule](int select,const std::function<void(QList<SortRule>&)> &change){
+        QList<SortRule> rules;for(int i=0;i<table->rowCount();++i)rules<<rowRule(i);
+        change(rules);table->setRowCount(0);for(const auto &r:rules)addRow(r);
+        if(select>=0&&select<table->rowCount())table->selectRow(select);
+    };
+    auto*row=new QHBoxLayout;l->addLayout(row);
+    auto button=[row,d](const QString &icon,const QString &text,auto action){auto*b=new QPushButton(QIcon::fromTheme(icon),text);row->addWidget(b);QObject::connect(b,&QPushButton::clicked,d,action);return b;};
+    button("list-add","Add rule",[this,table,addRow,fenceId]{
+        SortRule r;r.kind="type";r.pattern="images";
+        r.fence=fenceId;if(r.fence.isEmpty())for(const auto &f:m_doc.fences)if(f.folder.isEmpty()){r.fence=f.id;break;}
+        addRow(r);table->selectRow(table->rowCount()-1);});
+    button("list-remove","Remove",[table]{if(table->currentRow()>=0)table->removeRow(table->currentRow());});
+    button("go-up","Move up",[table,rebuild]{const int r=table->currentRow();if(r>0)rebuild(r-1,[r](QList<SortRule> &l){l.swapItemsAt(r,r-1);});});
+    button("go-down","Move down",[table,rebuild]{const int r=table->currentRow();if(r>=0&&r<table->rowCount()-1)rebuild(r+1,[r](QList<SortRule> &l){l.swapItemsAt(r,r+1);});});
+    row->addStretch();
+    auto collect=[table,rowRule,d](QList<SortRule> *out){
+        QStringList problems;
+        for(int i=0;i<table->rowCount();++i){const auto r=rowRule(i);if(!r.isValid())problems<<QString::number(i+1);else *out<<r;}
+        if(!problems.isEmpty()){QMessageBox::warning(d,"Check the rules",QString("Rule %1 needs a pattern and a sector.").arg(problems.join(", ")));return false;}
+        return true;
+    };
+    button("view-sort","Sort desktop now",[this,collect,d]{
+        QList<SortRule> rules;if(!collect(&rules))return;
+        QJsonArray a;for(const auto &r:rules)a.append(r.toJson());SetRules(QString::fromUtf8(QJsonDocument(a).toJson()));
+        const int n=SortDesktopNow();
+        QMessageBox::information(d,"Sort desktop now",n?QString("%1 desktop icon%2 sorted into sectors.").arg(n).arg(n==1?" was":"s were"):QString("No loose desktop icons matched a rule."));});
+    auto*buttons=new QDialogButtonBox(QDialogButtonBox::Save|QDialogButtonBox::Cancel);l->addWidget(buttons);
+    connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);
+    connect(buttons,&QDialogButtonBox::accepted,d,[this,collect,d]{
+        QList<SortRule> rules;if(!collect(&rules))return;
+        QJsonArray a;for(const auto &r:rules)a.append(r.toJson());
+        if(SetRules(QString::fromUtf8(QJsonDocument(a).toJson())))d->close();});
+    // Opened from a sector with no rules yet: start one for it.
+    if(!fenceId.isEmpty()){bool has=false;for(const auto &r:m_doc.rules)if(r.fence==fenceId)has=true;
+        if(!has){SortRule r;r.kind="type";r.pattern="images";r.fence=fenceId;addRow(r);table->selectRow(table->rowCount()-1);}}
+    d->resize(720,420);d->show();
+}
+// ---- Layouts dialog ----
+void Controller::openLayoutsDialog(){
+    if(m_layoutsDialog){m_layoutsDialog->show();m_layoutsDialog->raise();m_layoutsDialog->activateWindow();return;}
+    auto*d=new QDialog;d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Layouts");m_layoutsDialog=d;
+    auto*l=new QVBoxLayout(d);
+    auto*intro=new QLabel("A saved layout keeps every sector: where it is, how it looks and which icons it holds.");intro->setWordWrap(true);l->addWidget(intro);
+    auto*list=new QListWidget;l->addWidget(list);
+    auto refresh=[this,list]{
+        const auto selected=list->currentItem()?list->currentItem()->data(Qt::UserRole).toString():QString();list->clear();
+        for(const auto &v:QJsonDocument::fromJson(Layouts().toUtf8()).array()){const auto o=v.toObject();
+            const auto when=QDateTime::fromString(o.value("saved").toString(),Qt::ISODate).toLocalTime();
+            auto*i=new QListWidgetItem(QString("%1 — %2 sector%3, saved %4").arg(o.value("name").toString()).arg(o.value("sectors").toInt())
+                .arg(o.value("sectors").toInt()==1?"":"s",when.isValid()?QLocale().toString(when,QLocale::ShortFormat):QString("earlier")),list);
+            i->setData(Qt::UserRole,o.value("name").toString());if(o.value("name").toString()==selected)list->setCurrentItem(i);}
+        if(!list->currentItem()&&list->count())list->setCurrentRow(0);
+    };
+    refresh();
+    auto*row=new QHBoxLayout;l->addLayout(row);
+    auto button=[row,d](const QString &icon,const QString &text,auto action){auto*b=new QPushButton(QIcon::fromTheme(icon),text);row->addWidget(b);QObject::connect(b,&QPushButton::clicked,d,action);};
+    auto current=[list]{return list->currentItem()?list->currentItem()->data(Qt::UserRole).toString():QString();};
+    button("document-save","Save current…",[this,d,refresh]{
+        bool ok=false;const auto name=QInputDialog::getText(d,"Save layout","Name for this layout:",QLineEdit::Normal,{},&ok);
+        if(!ok||FenceDocument::sanitizeSnapshotName(name).isEmpty())return;
+        if(m_doc.snapshot(name)&&QMessageBox::question(d,"Replace layout?",QString("Replace the saved layout “%1”?").arg(FenceDocument::sanitizeSnapshotName(name)))!=QMessageBox::Yes)return;
+        SaveLayout(name);refresh();});
+    button("edit-undo","Restore",[this,d,refresh,current]{const auto name=current();if(name.isEmpty())return;
+        if(QMessageBox::question(d,"Restore layout?",QString("Replace your sectors with “%1”?\n\nYour current layout is kept as “%2”.").arg(name,BeforeRestore))!=QMessageBox::Yes)return;
+        RestoreLayout(name);refresh();});
+    button("edit-rename","Rename…",[this,d,refresh,current]{const auto name=current();if(name.isEmpty())return;
+        bool ok=false;const auto to=QInputDialog::getText(d,"Rename layout","New name:",QLineEdit::Normal,name,&ok);
+        if(ok&&!RenameLayout(name,to)&&FenceDocument::sanitizeSnapshotName(to)!=name)QMessageBox::warning(d,"Rename layout","That name is empty or already used.");refresh();});
+    button("edit-delete","Delete",[this,d,refresh,current]{const auto name=current();if(name.isEmpty())return;
+        if(QMessageBox::question(d,"Delete layout?",QString("Delete the saved layout “%1”? Your sectors stay as they are.").arg(name))==QMessageBox::Yes){DeleteLayout(name);refresh();}});
+    l->addSpacing(8);
+    auto*perSetup=new QCheckBox("Remember a layout for each monitor setup and switch to it automatically");
+    perSetup->setChecked(m_doc.settings.layoutPerSetup);l->addWidget(perSetup);
+    int setups=0;for(const auto &snap:m_doc.snapshots)if(!snap.setup.isEmpty())++setups;
+    auto*note=new QLabel(QString("Plugging monitors in or out, or changing resolution, puts each sector back where it was on that setup. "
+                                 "Icons are not changed by this. %1 setup%2 remembered.").arg(setups).arg(setups==1?"":"s"));
+    note->setWordWrap(true);note->setEnabled(false);l->addWidget(note);
+    connect(perSetup,&QCheckBox::toggled,d,[this](bool on){SetOption("layoutPerSetup",on?"true":"false");});
+    auto*close=new QDialogButtonBox(QDialogButtonBox::Close);l->addWidget(close);connect(close,&QDialogButtonBox::rejected,d,&QDialog::close);
+    d->resize(560,420);d->show();
 }

@@ -438,6 +438,228 @@ private slots:
     FenceDocument::fromJson(QByteArray(old).replace("\"geometry\"", "\"hiddenTitleOpacity\":\"half\",\"geometry\""), &error);
     QVERIFY(!error.isEmpty());
   }
+  void rulesPersistAndBadOnesAreDropped() {
+    FenceDocument d;
+    const auto id = d.addFence("S", QRect(0, 0, 300, 200), "Pics");
+    SortRule r; r.kind = "type"; r.pattern = "images"; r.fence = id;
+    SortRule off; off.kind = "extension"; off.pattern = "AppImage"; off.fence = id; off.enabled = false;
+    d.rules = {r, off};
+    QString error;
+    const auto copy = FenceDocument::fromJson(d.toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(copy.rules.size(), 2);
+    QCOMPARE(copy.rules[0].pattern, QString("images"));
+    QCOMPARE(copy.rules[1].enabled, false);
+    QCOMPARE(copy.toJson(), d.toJson());
+    // An unusable rule never blocks loading the sectors.
+    auto root = QJsonDocument::fromJson(d.toJson()).object();
+    auto rules = root["rules"].toArray();
+    rules.append(QJsonObject{{"kind", "type"}, {"pattern", "bogus"}, {"fence", id}});
+    rules.append(QString("not an object"));
+    root["rules"] = rules;
+    const auto tolerant = FenceDocument::fromJson(QJsonDocument(root).toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(tolerant.rules.size(), 2);
+    QCOMPARE(tolerant.fences.size(), 1);
+    // Old files without rules or snapshots still load.
+    root.remove("rules"); root.remove("snapshots");
+    QVERIFY(FenceDocument::fromJson(QJsonDocument(root).toJson(), &error).rules.isEmpty());
+    QVERIFY(error.isEmpty());
+  }
+  void namedSnapshotsRestoreEverything() {
+    FenceDocument d;
+    const auto a = d.addFence("S", QRect(10, 10, 300, 200), "A");
+    d.addItems(a, {"file:///home/u/Desktop/one.txt"});
+    d.setColor(a, "#112233");
+    QVERIFY(!d.saveSnapshot("   ", "t0"));
+    QVERIFY(d.saveSnapshot("  Work  setup ", "t1"));
+    QCOMPARE(d.snapshotNames(), QStringList{"Work setup"});
+    // Change everything: move, recolour, new contents, a new sector.
+    d.setGeometry(a, QRect(500, 500, 400, 300)); d.setColor(a, "#ffffff");
+    d.addItems(a, {"file:///home/u/Desktop/two.txt"});
+    const auto b = d.addFence("S", QRect(0, 0, 200, 200), "B");
+    QVERIFY(d.restoreSnapshot("Work setup"));
+    QCOMPARE(d.fences.size(), 1);
+    QCOMPARE(d.fences[0].geometry, QRect(10, 10, 300, 200));
+    QCOMPARE(d.fences[0].appearance.color, QString("#112233"));
+    QCOMPARE(d.fences[0].items, QStringList{"file:///home/u/Desktop/one.txt"});
+    QVERIFY(d.indexOf(b) < 0);
+    QVERIFY(!d.restoreSnapshot("Nope"));
+    // Same name replaces; rename refuses clashes; remove.
+    QVERIFY(d.saveSnapshot("Work setup", "t2"));
+    QCOMPARE(d.snapshotNames().size(), 1);
+    QCOMPARE(d.snapshot("Work setup")->saved, QString("t2"));
+    QVERIFY(d.saveSnapshot("Gaming", "t3"));
+    QVERIFY(!d.renameSnapshot("Gaming", "Work setup"));
+    QVERIFY(!d.renameSnapshot("Gaming", "  "));
+    QVERIFY(d.renameSnapshot("Gaming", "Games"));
+    QCOMPARE(d.snapshotNames(), (QStringList{"Work setup", "Games"}));
+    QVERIFY(d.removeSnapshot("Games"));
+    QVERIFY(!d.removeSnapshot("Games"));
+    // Round trip.
+    QString error;
+    const auto copy = FenceDocument::fromJson(d.toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(copy.toJson(), d.toJson());
+    QCOMPARE(copy.snapshot("Work setup")->fences[0].items, QStringList{"file:///home/u/Desktop/one.txt"});
+  }
+  void setupLayoutsMoveSectorsOnly() {
+    FenceDocument d;
+    const auto a = d.addFence("eDP-1", QRect(10, 10, 300, 200), "A");
+    d.addItems(a, {"file:///home/u/Desktop/one.txt"});
+    QVERIFY(!d.hasSetup("laptop"));
+    d.rememberSetup("laptop", "t1");
+    QVERIFY(d.hasSetup("laptop"));
+    QVERIFY(d.snapshotNames().isEmpty());          // automatic ones are not named snapshots
+    // On the docked setup the sector moves to the big screen and gets more icons.
+    d.setScreen(a, "DP-1"); d.setGeometry(a, QRect(2000, 50, 500, 400)); d.setDock(a, "top");
+    d.addItems(a, {"file:///home/u/Desktop/two.txt"});
+    const auto b = d.addFence("DP-1", QRect(0, 0, 200, 200), "B");
+    d.rememberSetup("docked", "t2");
+    QVERIFY(d.applySetup("laptop"));
+    QCOMPARE(d.fences[0].screen, QString("eDP-1"));
+    QCOMPARE(d.fences[0].geometry, QRect(10, 10, 300, 200));
+    QCOMPARE(d.fences[0].dock, QString("none"));
+    QCOMPARE(d.fences[0].items.size(), 2);           // icons are not taken away
+    QVERIFY(d.indexOf(b) >= 0);                     // a sector the setup never saw stays
+    QVERIFY(!d.applySetup("laptop"));               // already there
+    QVERIFY(d.applySetup("docked"));
+    QCOMPARE(d.fences[0].geometry, QRect(2000, 50, 500, 400));
+    QVERIFY(!d.applySetup("unknown"));
+    QVERIFY(!d.applySetup(""));
+    d.rememberSetup("", "t3");
+    QCOMPARE(d.snapshots.size(), 2);
+    // Round trip keeps both kinds apart.
+    QString error;
+    const auto copy = FenceDocument::fromJson(d.toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(copy.hasSetup("laptop") && copy.hasSetup("docked"));
+    QCOMPARE(copy.toJson(), d.toJson());
+  }
+  void layoutPerSetupSetting() {
+    Settings s;
+    QCOMPARE(s.layoutPerSetup, true);
+    QVERIFY(s.set("layoutPerSetup", false)); QCOMPARE(s.layoutPerSetup, false);
+    QCOMPARE(s.snapToFences, true); QCOMPARE(s.dimWhenUnfocused, false);
+    QCOMPARE(Settings::fromJson(s.toJson()).layoutPerSetup, false);
+    QVERIFY(!s.set("layoutPerSetup", 0));
+    // Previews like Dolphin: on by default.
+    QCOMPARE(Settings{}.showPreviews, true);
+    QVERIFY(s.set("showPreviews", false)); QCOMPARE(s.showPreviews, false);
+    QCOMPARE(s.layoutPerSetup, false); QCOMPARE(s.snapToFences, true);
+    QCOMPARE(Settings::fromJson(s.toJson()).showPreviews, false);
+    QCOMPARE(Settings::fromJson(QJsonObject{}).showPreviews, true);
+    QVERIFY(!s.set("showPreviews", "yes"));
+    // Quick-hide shortcut and mouse action: on by default.
+    QCOMPARE(Settings{}.quickHide, true);
+    QVERIFY(s.set("quickHide", false)); QCOMPARE(s.quickHide, false); QCOMPARE(s.showPreviews, false);
+    QCOMPARE(Settings::fromJson(s.toJson()).quickHide, false);
+  }
+  void brokenSnapshotsAreDropped() {
+    FenceDocument d;
+    d.addFence("S", QRect(0, 0, 300, 200), "A");
+    d.saveSnapshot("Good", "t");
+    auto root = QJsonDocument::fromJson(d.toJson()).object();
+    auto snaps = root["snapshots"].toArray();
+    snaps.append(QJsonObject{{"name", "Bad"}, {"setup", ""}, {"saved", ""}, {"fences", QJsonArray{QJsonObject{{"id", "x"}}}}});
+    snaps.append(QJsonObject{{"name", "Both"}, {"setup", "s"}, {"saved", ""}, {"fences", QJsonArray{}}});
+    snaps.append(QJsonObject{{"name", "Good"}, {"setup", ""}, {"saved", ""}, {"fences", QJsonArray{}}}); // duplicate name
+    root["snapshots"] = snaps;
+    QString error;
+    const auto copy = FenceDocument::fromJson(QJsonDocument(root).toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(copy.snapshotNames(), QStringList{"Good"});
+    QCOMPARE(copy.snapshot("Good")->fences.size(), 1);
+  }
+  void tabsStackSectors() {
+    FenceDocument d;
+    const auto a = d.addFence("S", QRect(10, 10, 300, 200), "A");
+    const auto b = d.addFence("S", QRect(400, 10, 300, 200), "B");
+    const auto c = d.addFence("S", QRect(800, 10, 300, 200), "C");
+    d.addItems(b, {"file:///home/u/Desktop/b.txt"});
+    QCOMPARE(d.tabHost(a), a); QCOMPARE(d.tabGroup(a), QStringList{a});
+    QVERIFY(!d.addTab(a, a));
+    QVERIFY(d.addTab(a, b));                         // B is now a tab of A, and shown
+    QCOMPARE(d.tabGroup(b), (QStringList{a, b}));
+    QCOMPARE(d.tabHost(b), a);
+    QCOMPARE(d.activeTabOf(a), b);
+    QVERIFY(!d.addTab(b, a));                        // already together
+    QCOMPARE(d.fence(b)->items.size(), 1);           // its icons come along
+    QVERIFY(d.setActiveTab(a)); QCOMPARE(d.activeTabOf(b), a);
+    // A stack dropped onto another brings all its tabs.
+    QVERIFY(d.addTab(c, a));
+    QCOMPARE(d.tabGroup(a), (QStringList{c, a, b}));
+    QVERIFY(d.fence(a)->tabs.isEmpty());
+    QCOMPARE(d.activeTabOf(c), a);
+    // Detach a tab: out on its own where asked; the stack shows its neighbour.
+    QVERIFY(d.detachTab(a, QRect(50, 300, 320, 220)));
+    QCOMPARE(d.tabGroup(c), (QStringList{c, b}));
+    QCOMPARE(d.fence(a)->geometry, QRect(50, 300, 320, 220));
+    QCOMPARE(d.activeTabOf(c), c);
+    QVERIFY(!d.detachTab(a, QRect()));                // not in a stack
+    // Detaching the shown tab further along shows the tab before it.
+    QVERIFY(d.addTab(c, a));                          // stack: C, B, A (A shown)
+    QCOMPARE(d.tabGroup(c), (QStringList{c, b, a}));
+    QVERIFY(d.detachTab(a, QRect(50, 300, 320, 220)));
+    QCOMPARE(d.activeTabOf(c), b);
+    QCOMPARE(d.fence(c)->activeTab, b);
+    // Detaching the host hands the stack (place, edge, looks) to the next tab.
+    d.setDock(c, "top"); d.setColor(c, "#112233"); d.setFollowTheme(c, false);
+    QVERIFY(d.setActiveTab(b));
+    QVERIFY(d.detachTab(c, QRect(900, 500, 300, 200)));
+    QCOMPARE(d.tabGroup(b), QStringList{b});
+    QCOMPARE(d.fence(b)->geometry, QRect(800, 10, 300, 200));
+    QCOMPARE(d.fence(b)->dock, QString("top"));
+    QCOMPARE(d.fence(b)->appearance.color, QString("#112233"));
+    QCOMPARE(d.fence(c)->dock, QString("none"));
+    QCOMPARE(d.fence(c)->geometry, QRect(900, 500, 300, 200));
+    // Locked sectors don't join or take tabs.
+    d.setLocked(a, true);
+    QVERIFY(!d.addTab(a, c)); QVERIFY(!d.addTab(c, a));
+    d.setLocked(a, false);
+    // Forgetting a tab or a host keeps the rest of the stack.
+    QVERIFY(d.addTab(a, b)); QVERIFY(d.addTab(a, c));
+    QVERIFY(d.removeFence(b));
+    QCOMPARE(d.tabGroup(a), (QStringList{a, c}));
+    QVERIFY(d.removeFence(a));
+    QCOMPARE(d.tabGroup(c), QStringList{c});
+    QCOMPARE(d.fences.size(), 1);
+  }
+  void tabsSurviveSavingAndBadReferencesAreDropped() {
+    FenceDocument d;
+    const auto a = d.addFence("S", QRect(10, 10, 300, 200), "A");
+    const auto b = d.addFence("S", QRect(400, 10, 300, 200), "B");
+    const auto c = d.addFence("S", QRect(800, 10, 300, 200), "C");
+    QVERIFY(d.addTab(a, b));
+    QString error;
+    const auto copy = FenceDocument::fromJson(d.toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(copy.tabGroup(b), (QStringList{a, b}));
+    QCOMPARE(copy.activeTabOf(a), b);
+    QCOMPARE(copy.toJson(), d.toJson());
+    // Hand-edited nonsense: missing ids, self, a tab in two stacks, a tab that is a host.
+    auto root = QJsonDocument::fromJson(d.toJson()).object();
+    auto fences = root["fences"].toArray();
+    auto fa = fences[0].toObject(); fa["tabs"] = QJsonArray{b, "ghost", a, b}; fa["activeTab"] = "ghost"; fences[0] = fa;
+    auto fc = fences[2].toObject(); fc["tabs"] = QJsonArray{b, a}; fences[2] = fc;
+    root["fences"] = fences;
+    const auto fixed = FenceDocument::fromJson(QJsonDocument(root).toJson(), &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(fixed.tabGroup(a), (QStringList{a, b}));
+    QVERIFY(fixed.fence(a)->tabs == QStringList{b});
+    QVERIFY(fixed.fence(c)->tabs.isEmpty());          // b already stacked; a is a host
+    QCOMPARE(fixed.activeTabOf(a), a);                // unknown active tab: the host
+    QCOMPARE(FenceDocument::fromJson(fixed.toJson(), &error).toJson(), fixed.toJson());
+    // Wrong types are refused like other fence fields.
+    fa["tabs"] = "b"; fences[0] = fa; root["fences"] = fences;
+    FenceDocument::fromJson(QJsonDocument(root).toJson(), &error);
+    QVERIFY(!error.isEmpty());
+    // Snapshots keep stacks.
+    QVERIFY(d.saveSnapshot("Stacked", "t"));
+    QVERIFY(d.detachTab(b, QRect(0, 0, 200, 200)));
+    QVERIFY(d.restoreSnapshot("Stacked"));
+    QCOMPARE(d.tabGroup(a), (QStringList{a, b}));
+  }
 };
 QTEST_GUILESS_MAIN(DocumentTest)
 #include "test_document.moc"

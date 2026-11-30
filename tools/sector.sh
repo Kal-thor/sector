@@ -21,6 +21,9 @@ xattr=user.kde.fm.viewproperties#1
 appletsrc=plasma-org.kde.plasma.desktop-appletsrc
 mousekey='RightButton;ControlModifier'
 plugin=io.github.kal_thor.sector.draw
+# Ctrl+middle-click: quick-hide (middle-click alone keeps KDE's paste).
+quickkey='MiddleButton;ControlModifier'
+quickplugin=io.github.kal_thor.sector.quickhide
 envfile=$HOME/.config/plasma-workspace/env/sector.sh
 plugins=$HOME/.local/lib/qt6/plugins
 # Earlier builds were called "plasma-fences"; migrate_old moves their install over.
@@ -112,28 +115,40 @@ draw_on(){
   printf 'case ":$QT_PLUGIN_PATH:" in *":%s:"*) ;; *) export QT_PLUGIN_PATH="%s${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}";; esac\n' "$plugins" "$plugins" > "$envfile"
   local current; current=$(systemctl --user show-environment | sed -n 's/^QT_PLUGIN_PATH=//p')
   case ":$current:" in *":$plugins:"*) ;; *) systemctl --user set-environment "QT_PLUGIN_PATH=$plugins${current:+:$current}";; esac
-  local bound; bound=$(mouse_get "$mousekey")
-  if [ "$bound" = "$plugin" ]; then say "Ctrl+right-click already draws fences"; return 0; fi
-  if [ -n "$bound" ]; then say "Ctrl+right-click is already used by $bound; left alone (Meta+Shift+N still works)"; return 0; fi
+  # Each mouse action is bound only if its button is free; one shell restart for all.
+  local want=() key plug mark label bound
+  for spec in "$mousekey|$plugin|mouse-bound|Ctrl+right-click draws a fence" "$quickkey|$quickplugin|mouse-bound-quickhide|Ctrl+middle-click hides and shows sectors"; do
+    IFS='|' read -r key plug mark label <<<"$spec"
+    [ -e "$state/$mark" ] && continue
+    bound=$(mouse_get "$key")
+    if [ "$bound" = "$plug" ]; then echo bound > "$state/$mark"; continue; fi
+    if [ -n "$bound" ]; then say "${key%%;*}+Ctrl is already used by $bound; left alone (the keyboard shortcut still works)"; continue; fi
+    want+=("$spec")
+  done
+  [ ${#want[@]} -gt 0 ] || return 0
   systemctl --user stop plasma-plasmashell
   # A missing group means Plasma's defaults; keep them when adding ours.
   [ -n "$(mouse_get 'RightButton;NoModifier')" ] || { mouse_set 'RightButton;NoModifier' org.kde.contextmenu; mouse_set 'MiddleButton;NoModifier' org.kde.paste; }
-  mouse_set "$mousekey" "$plugin"
-  echo bound > "$state/mouse-bound"
+  for spec in "${want[@]}"; do
+    IFS='|' read -r key plug mark label <<<"$spec"
+    mouse_set "$key" "$plug"; echo bound > "$state/$mark"
+  done
   restart_shell
-  say "Ctrl+right-click on the desktop draws a fence (change it in Desktop and Wallpaper > Mouse Actions)"
+  for spec in "${want[@]}"; do IFS='|' read -r key plug mark label <<<"$spec"; say "$label (change it in Desktop and Wallpaper > Mouse Actions)"; done
 }
 draw_off(){
   rm -f "$envfile"
-  if [ -e "$state/mouse-bound" ]; then
-    rm -f "$state/mouse-bound"
-    if [ "$(mouse_get "$mousekey")" = "$plugin" ]; then
-      systemctl --user stop plasma-plasmashell
-      kwriteconfig6 --file "$appletsrc" --group ActionPlugins --group 0 --key "$mousekey" --delete
-      restart_shell
-      say "Ctrl+right-click mouse action removed"
+  local changed=0 key plug mark
+  for spec in "$mousekey|$plugin|mouse-bound" "$quickkey|$quickplugin|mouse-bound-quickhide"; do
+    IFS='|' read -r key plug mark <<<"$spec"
+    [ -e "$state/$mark" ] || continue
+    rm -f "$state/$mark"
+    if [ "$(mouse_get "$key")" = "$plug" ]; then
+      [ $changed = 1 ] || systemctl --user stop plasma-plasmashell
+      kwriteconfig6 --file "$appletsrc" --group ActionPlugins --group 0 --key "$key" --delete; changed=1
     fi
-  fi
+  done
+  [ $changed = 0 ] || { restart_shell; say "desktop mouse actions removed"; }
 }
 
 migrate_old(){
@@ -168,12 +183,12 @@ install)
   draw_on
   sleep 2
   systemctl --user is-active --quiet sector || die "helper did not start: journalctl --user -u sector"
-  say "installed; helper running and enabled at login; Meta+Shift+N draws a new fence"
+  say "installed; helper running and enabled at login; Meta+Shift+N draws a new fence, Meta+Shift+D hides/shows sectors"
   ;;
 update)
   if [ -e "$old_unit" ] || [ -d "$old_config" ]; then die "an earlier plasma-fences install is present; run: $0 install"; fi
   install_files; systemctl --user restart sector.service
-  [ -e "$state/mouse-bound" ] || draw_on
+  { [ -e "$state/mouse-bound" ] && [ -e "$state/mouse-bound-quickhide" ]; } || draw_on
   say "updated and restarted"
   ;;
 uninstall)
