@@ -64,4 +64,4 @@ Fences are stored in `~/.config/sector/config.json`.
 - `tools` – installer and live-test helpers (`SECTOR_VINPUT` overrides the bundled `vinput.py`)
 
 ## Licence
-Not chosen yet.
+GPL-2.0-or-later; see `LICENSE`. Code under `native-desktop/vendor/plasma-desktop` comes from KDE's plasma-desktop and keeps its original licences (GPL-2.0-or-later / LGPL-2.0-or-later, texts in its `LICENSES/` folder).
