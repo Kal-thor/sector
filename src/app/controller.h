@@ -50,6 +50,13 @@ public:
     void enableDesktopHiding(const QString &stateDirectory);
     QString desktopUrl() const;
     bool drawing() const {return m_drawing;}
+    // KWin treats the fence surfaces as desktop windows stacked above Plasma's own
+    // desktop, so when an edit-mode popup closes KWin hands focus to them; plasmashell
+    // then has no focused window and leaves edit mode (e.g. mid-drag of a panel widget).
+    // The surfaces are therefore unmapped while Plasma is in edit mode.
+    static bool surfacesShownFor(bool plasmaEditMode){return !plasmaEditMode;}
+    bool plasmaEditMode() const {return m_plasmaEditMode;}
+    void setPlasmaEditMode(bool on);
     // Draw mode: the fence surfaces cover the screen and the user drags a box.
     Q_INVOKABLE QString finishDrawing(const QString &screen,int x,int y,int width,int height);
     Q_INVOKABLE void cancelDrawing();
@@ -97,6 +104,8 @@ public:
     // setup's layout and switch to the one saved for `key`, if any.
     void setScreenSetup(const QString &key);
     static QString currentScreenSetup();
+private slots:
+    void kwinShowingDesktopChanged(bool showing);
 public slots:
     Q_SCRIPTABLE QString CreateFence();
     Q_SCRIPTABLE QString CreateFenceAt(const QString &screen,int x,int y,int width,int height,bool askName);
@@ -200,6 +209,9 @@ private:
     QByteArray m_desktopConfig;
     void setDrawing(bool on);
     bool m_drawing=false;
+    void pollPlasmaEditMode();
+    bool m_plasmaEditMode=false;
+    QTimer m_editModePoll; // runs only while KWin shows the desktop (edit mode does)
     std::unique_ptr<Fences::HiddenList> m_hiding;
     QStringList m_hidingApplied;
     bool m_hidingReleased=false;

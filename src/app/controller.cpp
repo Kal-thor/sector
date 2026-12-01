@@ -310,6 +310,26 @@ void Controller::setDrawing(bool on){
     }
     emit drawingChanged();
 }
+void Controller::setPlasmaEditMode(bool on){
+    if(m_plasmaEditMode==on)return;
+    m_plasmaEditMode=on;
+    if(on&&m_drawing)setDrawing(false);
+    for(auto *v:std::as_const(m_surfaces))v->setVisible(surfacesShownFor(on));
+}
+void Controller::kwinShowingDesktopChanged(bool showing){
+    // Plasma has no change signal for editMode, but entering it shows the desktop.
+    if(showing){pollPlasmaEditMode();m_editModePoll.start();}
+    else{m_editModePoll.stop();pollPlasmaEditMode();}
+}
+void Controller::pollPlasmaEditMode(){
+    auto m=QDBusMessage::createMethodCall("org.kde.plasmashell","/PlasmaShell","org.freedesktop.DBus.Properties","Get");
+    m<<QString("org.kde.PlasmaShell")<<QString("editMode");
+    auto *watcher=new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(m,1000),this);
+    connect(watcher,&QDBusPendingCallWatcher::finished,this,[this,watcher]{
+        QDBusPendingReply<QDBusVariant> r=*watcher;watcher->deleteLater();
+        setPlasmaEditMode(!r.isError()&&r.value().variant().toBool());
+    });
+}
 bool Controller::ReleaseDesktop(){
     if(!m_hiding)return true;
     QString error;
@@ -754,6 +774,10 @@ void Controller::observePanels(){
 }
 void Controller::startSurfaces(){
     if(m_surfacesEnabled)return;m_surfacesEnabled=true;rebuildSurfaces();if(!qEnvironmentVariableIsSet("PLASMA_FENCES_NO_OBSERVER"))observePanels();
+    m_editModePoll.setInterval(400);
+    connect(&m_editModePoll,&QTimer::timeout,this,&Controller::pollPlasmaEditMode,Qt::UniqueConnection);
+    QDBusConnection::sessionBus().connect("org.kde.KWin","/KWin","org.kde.KWin","showingDesktopChanged",this,SLOT(kwinShowingDesktopChanged(bool)));
+    pollPlasmaEditMode();
     m_setupKey=currentScreenSetup(); // the saved sectors are the newest layout for this setup
     connect(qApp,&QGuiApplication::screenAdded,this,[this](QScreen*s){rebuildSurfaces();m_setupTimer.start();
         connect(s,&QScreen::geometryChanged,&m_setupTimer,qOverload<>(&QTimer::start));});
@@ -780,7 +804,7 @@ void Controller::rebuildSurfaces(){
         v->setMask(QRegion(QRect(-2,-2,1,1)));
         v->setSource(QUrl::fromLocalFile(asset("qml/Desktop.qml")));
         if(v->status()!=QQuickView::Ready){notifyError("Could not load fence interface.");continue;}
-        v->show();
+        if(surfacesShownFor(m_plasmaEditMode))v->show();
         connect(s,&QScreen::geometryChanged,this,[this]{if(rowCount())emit dataChanged(index(0),index(rowCount()-1),{RecordRole});});
     }
     for(auto it=m_surfaces.begin();it!=m_surfaces.end();) {
@@ -792,6 +816,8 @@ void Controller::rebuildSurfaces(){
 void Controller::stopSurfaces(){
     if(!m_surfacesEnabled)return;m_surfacesEnabled=false;
     qDeleteAll(m_surfaces);m_surfaces.clear();
+    m_editModePoll.stop();
+    QDBusConnection::sessionBus().disconnect("org.kde.KWin","/KWin","org.kde.KWin","showingDesktopChanged",this,SLOT(kwinShowingDesktopChanged(bool)));
     auto m=QDBusMessage::createMethodCall("org.kde.KWin","/Scripting","org.kde.kwin.Scripting","unloadScript");
     m<<QString("sector-panels");QDBusConnection::sessionBus().call(m);
 }

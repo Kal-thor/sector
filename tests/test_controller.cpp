@@ -10,6 +10,14 @@
 class ControllerTest: public QObject {
  Q_OBJECT
 private slots:
+ void surfacesHiddenDuringPlasmaEditMode() {
+   QVERIFY(Controller::surfacesShownFor(false));
+   QVERIFY(!Controller::surfacesShownFor(true));
+   QTemporaryDir dir; Controller c(dir.filePath("config.json"),nullptr,dir.path());
+   QVERIFY(!c.plasmaEditMode());
+   c.setPlasmaEditMode(true); QVERIFY(c.plasmaEditMode());
+   c.setPlasmaEditMode(false); QVERIFY(!c.plasmaEditMode());
+ }
  void renameOwnedFile() {
    QTemporaryDir dir; const auto desktop=dir.filePath("Desktop"); QDir().mkpath(desktop);
    const auto config=dir.filePath("config.json"), oldPath=desktop+"/Original.txt", newPath=desktop+"/New name.txt";
