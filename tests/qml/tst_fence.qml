@@ -7,6 +7,7 @@ TestCase {
  name: "FenceInteraction"
  width: 640; height: 500; visible: true; when: windowShown
  property string tabDropTarget: ""   // the canvas role (Desktop.qml)
+ property var stackRevealed: ({})    // ditto
  property var fake: ({
    settings: {hideDelay:80,animationDuration:30,handleThickness:8,handleLength:80,iconSize:48},
    record: function(id) { return {}; },
@@ -208,6 +209,36 @@ TestCase {
    // Elsewhere: an ordinary move.
    mousePress(test,20,18);mouseMove(test,60,200);mouseRelease(test,60,200);
    compare(stacked.length,1);verify(moves.indexOf(true)>=0);
+ }
+ function test_tabSwitchKeepsDockedStackOpen() {
+   // Each tab is its own tile; the newly shown one must not slide in again from the edge.
+   test.stackRevealed={};
+   var tabs=[{id:"one",title:"Work",active:true},{id:"two",title:"Games",active:false}];
+   var f1=make("top");f1.record=Object.assign({},f1.record,{tabs:tabs,tabHost:"one",tabHidden:false});
+   var f2=make("top");f2.record=Object.assign({},f2.record,{id:"two",tabs:tabs,tabHost:"one",tabHidden:true});
+   f1.reveal();tryCompare(f1,"progress",1);
+   compare(f2.progress,0);
+   var switched=[{id:"one",title:"Work",active:false},{id:"two",title:"Games",active:true}];
+   f1.record=Object.assign({},f1.record,{tabs:switched,tabHidden:true});
+   f2.record=Object.assign({},f2.record,{tabs:switched,tabHidden:false});
+   compare(f2.shown,true);compare(f2.progress,1);              // fully open at once, no slide
+   // A stack hidden at its edge stays hidden when its tab changes.
+   f2.hideNow();tryCompare(f2,"progress",0);
+   f1.record=Object.assign({},f1.record,{tabs:tabs,tabHidden:false});
+   f2.record=Object.assign({},f2.record,{tabs:tabs,tabHidden:true});
+   compare(f1.shown,false);compare(f1.progress,0);
+   test.stackRevealed={};
+ }
+ function test_desktopSwitchDropsSelectionAndHides() {
+   var f=make("top"),entries=[{name:"Item",url:"file:///fixture/0",icon:"text-plain",exists:true}];
+   f.record=Object.assign({},f.record,{items:entries});
+   f.reveal();tryCompare(f,"progress",1);
+   f.selectIndex(0);verify(f.busy);                         // a selection holds it open (keyboard use)
+   mouseMove(test,600,480);f.pointerOver=false;
+   f.desktopSwitched();
+   compare(f.selectedUrl,"");verify(!f.activeFocus);verify(!f.busy);
+   compare(f.shown,false);                                   // at once, no hide delay
+   tryCompare(f,"progress",0);
  }
  function test_tabDropHighlight() {
    var f=make("none");

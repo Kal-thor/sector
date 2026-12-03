@@ -321,6 +321,7 @@ void Controller::kwinShowingDesktopChanged(bool showing){
     if(showing){pollPlasmaEditMode();m_editModePoll.start();}
     else{m_editModePoll.stop();pollPlasmaEditMode();}
 }
+void Controller::kwinVirtualDesktopChanged(const QString &){emit virtualDesktopChanged();}
 void Controller::pollPlasmaEditMode(){
     auto m=QDBusMessage::createMethodCall("org.kde.plasmashell","/PlasmaShell","org.freedesktop.DBus.Properties","Get");
     m<<QString("org.kde.PlasmaShell")<<QString("editMode");
@@ -777,6 +778,7 @@ void Controller::startSurfaces(){
     m_editModePoll.setInterval(400);
     connect(&m_editModePoll,&QTimer::timeout,this,&Controller::pollPlasmaEditMode,Qt::UniqueConnection);
     QDBusConnection::sessionBus().connect("org.kde.KWin","/KWin","org.kde.KWin","showingDesktopChanged",this,SLOT(kwinShowingDesktopChanged(bool)));
+    QDBusConnection::sessionBus().connect("org.kde.KWin","/VirtualDesktopManager","org.kde.KWin.VirtualDesktopManager","currentChanged",this,SLOT(kwinVirtualDesktopChanged(QString)));
     pollPlasmaEditMode();
     m_setupKey=currentScreenSetup(); // the saved sectors are the newest layout for this setup
     connect(qApp,&QGuiApplication::screenAdded,this,[this](QScreen*s){rebuildSurfaces();m_setupTimer.start();
@@ -818,6 +820,7 @@ void Controller::stopSurfaces(){
     qDeleteAll(m_surfaces);m_surfaces.clear();
     m_editModePoll.stop();
     QDBusConnection::sessionBus().disconnect("org.kde.KWin","/KWin","org.kde.KWin","showingDesktopChanged",this,SLOT(kwinShowingDesktopChanged(bool)));
+    QDBusConnection::sessionBus().disconnect("org.kde.KWin","/VirtualDesktopManager","org.kde.KWin.VirtualDesktopManager","currentChanged",this,SLOT(kwinVirtualDesktopChanged(QString)));
     auto m=QDBusMessage::createMethodCall("org.kde.KWin","/Scripting","org.kde.kwin.Scripting","unloadScript");
     m<<QString("sector-panels");QDBusConnection::sessionBus().call(m);
 }

@@ -56,6 +56,12 @@ Item {
         default:event.accepted=false;
         }
     }
+    // Sector surfaces are on every virtual desktop and stay the focused window across a
+    // switch, so a selection would hold a docked sector open over the next desktop.
+    function desktopSwitched() {
+        selectedUrl="";focus=false;
+        if(!pointerOver)hideNow();
+    }
     readonly property var options: backend.settings
     readonly property string edge: record.dock
     readonly property bool verticalEdge: edge === "left" || edge === "right"
@@ -120,7 +126,22 @@ Item {
         if(busy) { hideTimer.stop(); shown=true; }
         else if(!pointerOver) scheduleHide();
     }
-    Behavior on progress { NumberAnimation { duration: root.options.animationDuration; easing.type: Easing.InOutQuad } }
+    // Tabs: each tab is its own tile, so the shown tab records whether the stack is
+    // open at its edge and a newly chosen tab takes that over without sliding in again.
+    readonly property string stackId: tabbed && typeof record.tabHost === "string" ? record.tabHost : ""
+    readonly property bool tabShown: stackId.length > 0 && record.tabHidden !== true
+    property bool snapping: false
+    function rememberStack() {
+        if(tabShown && edge !== "none" && canvas && canvas.stackRevealed !== undefined) canvas.stackRevealed[stackId] = shown;
+    }
+    onShownChanged: rememberStack()
+    onTabShownChanged: {
+        if(!tabShown || edge === "none" || !canvas || canvas.stackRevealed === undefined) return;
+        const open = canvas.stackRevealed[stackId] === true;
+        if(open !== shown) { snapping = true; hideTimer.stop(); shown = open; snapping = false; }
+        if(open && !pointerOver && !busy) scheduleHide();
+    }
+    Behavior on progress { enabled: !root.snapping; NumberAnimation { duration: root.options.animationDuration; easing.type: Easing.InOutQuad } }
     function reveal() {hideTimer.stop();shown=true;}
     function hideNow() {if(edge!=="none"&&!busy){hideTimer.stop();shown=false;}}
     function scheduleHide() {if(edge!=="none"&&!busy)hideTimer.restart();}

@@ -106,6 +106,7 @@ public:
     static QString currentScreenSetup();
 private slots:
     void kwinShowingDesktopChanged(bool showing);
+    void kwinVirtualDesktopChanged(const QString &id);
 public slots:
     Q_SCRIPTABLE QString CreateFence();
     Q_SCRIPTABLE QString CreateFenceAt(const QString &screen,int x,int y,int width,int height,bool askName);
@@ -175,6 +176,8 @@ signals:
     void themeColorsChanged();
     void quickHiddenChanged();
     void errorChanged();
+    // The current virtual desktop changed (sectors drop selections and hide).
+    void virtualDesktopChanged();
 private:
     void changed(const QString &id={});
     void saveSoon();

@@ -5,6 +5,8 @@ Item {
     readonly property bool drawing: fencesBackend.drawing === true
     // The sector whose title bar a dragged sector is over (it becomes a tab on drop).
     property string tabDropTarget: ""
+    // Tab stack host id -> open at its edge, so switching tabs keeps a revealed stack open.
+    property var stackRevealed: ({})
     function scheduleMask() {maskTimer.restart();}
     function reportMask() {
         var regions=[];
@@ -62,5 +64,9 @@ Item {
         screenName:outputName
     }
     onHeightChanged:scheduleMask()
+    Connections {
+        target:fencesBackend
+        function onVirtualDesktopChanged() {for(var i=0;i<fences.count;i++){var f=fences.itemAt(i);if(f)f.desktopSwitched();}}
+    }
     Component.onCompleted:scheduleMask()
 }
